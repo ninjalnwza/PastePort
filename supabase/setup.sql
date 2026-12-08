@@ -17,6 +17,12 @@
 --    clipshare.gc(), which every write call runs briefly first, so no call
 --    comes near the API's 3-second statement timeout, however much there is
 --    to free.
+--  * Files can be up to 250 MB, so there is room for about one at a time. A
+--    new file never pushes out an item that finished less than 5 minutes
+--    ago (the other devices need time to download it), and it only starts
+--    once the space of what it replaces has really been freed on disk.
+--    Until then clip_file_begin answers {"id": null, "wait": <seconds>} and
+--    the app asks again.
 -- =============================================================================
 
 create schema if not exists clipshare;
@@ -47,30 +53,57 @@ create table if not exists clipshare.chunks (
   primary key (item_id, idx)
 );
 
+-- File data that gc() has deleted but that may still take up disk space:
+-- PostgreSQL only reuses it after VACUUM (see disk_used()).
+create table if not exists clipshare.freed (
+  at    timestamptz not null default clock_timestamp(),
+  bytes bigint      not null
+);
+
 alter table clipshare.items  enable row level security;
 alter table clipshare.chunks enable row level security;
+alter table clipshare.freed  enable row level security;
 revoke all on all tables    in schema clipshare from public, anon, authenticated;
 revoke all on all sequences in schema clipshare from public, anon, authenticated;
+
+-- Vacuum the file data as soon as about 1 MB of it has been deleted (by
+-- default it waits until a fifth of the table is dead), so the space is soon
+-- free again. Not essential, so a refusal doesn't stop the install.
+do $$
+begin
+  alter table clipshare.chunks set (toast.autovacuum_vacuum_threshold = 500, toast.autovacuum_vacuum_scale_factor = 0);
+exception when others then
+  raise notice 'could not tune autovacuum for clipshare.chunks: %', sqlerrm;
+end
+$$;
 
 -- ----------------------------------------------------------------------------
 -- Limits (edit and re-run to change)
 -- ----------------------------------------------------------------------------
-create or replace function clipshare.limits(
+drop function if exists clipshare.limits();
+create function clipshare.limits(
   out retention   interval,
   out max_text    int,
   out max_file    bigint,
   out chunk_max   int,
   out room_quota  bigint,
-  out total_quota bigint)
+  out total_quota bigint,
+  out disk_quota  bigint,
+  out min_keep    interval,
+  out stall       interval)
 language sql immutable
 set search_path = ''
 as $$
   select interval '72 hours',          -- keep items this long
          2 * 1024 * 1024,              -- max encrypted text payload (chars)
-         50::bigint * 1024 * 1024,     -- max file size (bytes)
+         250::bigint * 1024 * 1024,    -- max file size (bytes)
          1024 * 1024 + 4096,           -- max encrypted chunk size (bytes)
-         250::bigint * 1024 * 1024,    -- storage per room (bytes)
-         380::bigint * 1024 * 1024     -- storage for all rooms (free DB is 500 MB)
+         300::bigint * 1024 * 1024,    -- storage per room (bytes)
+         300::bigint * 1024 * 1024,    -- storage for all rooms (bytes)
+         350::bigint * 1024 * 1024,    -- file data on disk, including space not reclaimed
+                                       -- yet (the free plan's database is 500 MB)
+         interval '5 minutes',         -- a new file never evicts items younger than this
+         interval '15 minutes'         -- an upload that gets no chunk for this long is abandoned
 $$;
 
 -- ----------------------------------------------------------------------------
@@ -122,7 +155,8 @@ $$;
 -- item. Steps repeat until p_budget has passed, with at least one step per
 -- call, so however much is waiting, a call stays short. Rows that another
 -- request is using are skipped; a later call frees them. Returns the number
--- of steps taken (0 = nothing left to free).
+-- of steps taken (0 = nothing left to free). The file data it deletes is
+-- noted in clipshare.freed until VACUUM has made the space reusable.
 create or replace function clipshare.gc(p_budget interval)
 returns int
 language plpgsql
@@ -132,8 +166,10 @@ as $$
 declare
   v_deadline  timestamptz := clock_timestamp() + coalesce(p_budget, interval '0');
   v_expired   timestamptz := now() - (select l.retention from clipshare.limits() l);
-  v_abandoned timestamptz := now() - interval '2 hours';
+  v_abandoned timestamptz := now() - (select l.stall from clipshare.limits() l);
   v_steps     int := 0;
+  v_bytes     bigint;
+  v_freed     bigint := 0;
   v_chunk     record;
   v_item      record;
 begin
@@ -145,7 +181,9 @@ begin
      limit 1
        for update of c skip locked;
     if found then
-      delete from clipshare.chunks c where c.item_id = v_chunk.item_id and c.idx = v_chunk.idx;
+      delete from clipshare.chunks c where c.item_id = v_chunk.item_id and c.idx = v_chunk.idx
+        returning pg_catalog.length(c.data) into v_bytes;
+      v_freed := v_freed + coalesce(v_bytes, 0);
     else
       -- No such chunks left: remove an expired item or abandoned upload, or
       -- drop the payload of a deleted item. A deleted item's row stays until
@@ -169,6 +207,9 @@ begin
     v_steps := v_steps + 1;
     exit when clock_timestamp() >= v_deadline;
   end loop;
+  if v_freed > 0 then
+    insert into clipshare.freed (bytes) values (v_freed);
+  end if;
   return v_steps;
 end
 $$;
@@ -180,22 +221,33 @@ drop function if exists clipshare.cleanup();
 -- Evict the oldest finished items until p_size more bytes fit in the quotas.
 -- Only live items count; deleted, expired and abandoned ones are on their
 -- way out (gc() frees them).
-create or replace function clipshare.make_space(p_room text, p_size bigint)
-returns void
+-- With p_keep (new files), items younger than p_keep are not evicted: the
+-- other devices may still be downloading them. If only such items, or
+-- uploads in progress, are in the way, it returns false and the caller
+-- should try again later; they will soon be old, finished or abandoned.
+drop function if exists clipshare.make_space(text, bigint);
+create or replace function clipshare.make_space(p_room text, p_size bigint, p_keep interval default null)
+returns boolean
 language plpgsql
 security definer
 set search_path = ''
 as $$
 declare
   l           record;
+  v_wait      boolean := coalesce(p_keep > interval '0', false);
+  v_keep      timestamptz := 'infinity';
   v_expired   timestamptz;
-  v_abandoned timestamptz := now() - interval '2 hours';
+  v_abandoned timestamptz;
   v_used      bigint;
   v_victim    uuid;
   v_room      text;
 begin
   select * into l from clipshare.limits();
   v_expired := now() - l.retention;
+  v_abandoned := now() - l.stall;
+  if v_wait then
+    v_keep := now() - p_keep;
+  end if;
 
   loop
     select coalesce(sum(i.size), 0) into v_used
@@ -205,9 +257,13 @@ begin
     exit when v_used + p_size <= l.room_quota;
     select i.id into v_victim from clipshare.items i
      where i.room = p_room and i.complete and not i.deleted and i.created_at >= v_expired
+       and i.created_at < v_keep
      order by i.created_at limit 1
        for update skip locked;
     if v_victim is null then
+      if v_wait and v_used > 0 then
+        return false;
+      end if;
       raise exception 'room storage is full, try again later' using errcode = 'P0001';
     end if;
     perform clipshare.tombstone(v_victim);
@@ -221,9 +277,13 @@ begin
     exit when v_used + p_size <= l.total_quota;
     select i.id, i.room into v_victim, v_room from clipshare.items i
      where i.complete and not i.deleted and i.created_at >= v_expired
+       and i.created_at < v_keep
      order by i.created_at limit 1
        for update skip locked;
     if v_victim is null then
+      if v_wait and v_used > 0 then
+        return false;
+      end if;
       raise exception 'storage is full, try again later' using errcode = 'P0001';
     end if;
     if v_room = p_room then
@@ -234,6 +294,47 @@ begin
       update clipshare.items i set deleted = true where i.id = v_victim;
     end if;
   end loop;
+  return true;
+end
+$$;
+
+-- Disk space that file data takes up or will soon take up: the chunks that
+-- are stored, the rest of the uploads in progress, and deleted chunks whose
+-- space PostgreSQL can't reuse yet. Deleted rows only become free space once
+-- VACUUM has passed (autovacuum runs about a minute after gc() deletes
+-- something). If no vacuum shows up in the statistics within 10 minutes, the
+-- space is assumed to be free anyway, so uploads can't wait forever.
+create or replace function clipshare.disk_used()
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_toast    oid;
+  v_vacuumed timestamptz;
+  v_stored   bigint;
+  v_promised bigint;
+  v_dead     bigint;
+begin
+  select c.reltoastrelid into v_toast
+    from pg_catalog.pg_class c
+   where c.oid = 'clipshare.chunks'::pg_catalog.regclass;
+  v_vacuumed := greatest(pg_catalog.pg_stat_get_last_vacuum_time(v_toast),
+                         pg_catalog.pg_stat_get_last_autovacuum_time(v_toast),
+                         pg_catalog.clock_timestamp() - interval '10 minutes');
+  delete from clipshare.freed f where f.at < v_vacuumed;
+
+  select coalesce(sum(pg_catalog.length(c.data)), 0) into v_stored from clipshare.chunks c;
+  select coalesce(sum(greatest(i.size - coalesce((select sum(pg_catalog.length(c.data))
+                                                     from clipshare.chunks c
+                                                    where c.item_id = i.id), 0), 0)), 0)
+    into v_promised
+    from clipshare.items i
+   where i.kind = 'blob' and not i.complete and not i.deleted
+     and i.created_at >= now() - (select l.stall from clipshare.limits() l);
+  select coalesce(sum(f.bytes), 0) into v_dead from clipshare.freed f;
+  return v_stored + v_promised + v_dead;
 end
 $$;
 
@@ -310,6 +411,10 @@ end
 $$;
 
 -- Start a file upload. p_size = plaintext bytes, p_chunks = number of chunks.
+-- Returns {id}, or {id: null, wait: <seconds>} when the space the file needs
+-- is not free yet: call again with the same arguments after that long.
+-- While the upload is in progress, the same arguments return the same id, so
+-- a retried call doesn't reserve the space twice.
 create or replace function public.clip_file_begin(p_room text, p_sender text, p_payload text, p_size bigint, p_chunks int)
 returns jsonb
 language plpgsql
@@ -317,8 +422,10 @@ security definer
 set search_path = ''
 as $$
 declare
-  l    record;
-  v_id uuid;
+  l      record;
+  v_need bigint;
+  v_gc   int;
+  v_id   uuid;
 begin
   perform clipshare.check_room(p_room);
   select * into l from clipshare.limits();
@@ -331,11 +438,28 @@ begin
   if p_chunks is null or p_chunks < 1 or p_chunks > 100000 then
     raise exception 'invalid chunk count' using errcode = '22023';
   end if;
-  perform clipshare.gc(interval '0.5 seconds');
+  v_need := p_size + p_chunks * 128;
+  v_gc := clipshare.gc(interval '1 second');
   perform clipshare.lock_room(p_room);
-  perform clipshare.make_space(p_room, p_size + p_chunks * 128);
+  -- The payload is encrypted with a random IV, so it identifies the upload.
+  select i.id into v_id from clipshare.items i
+   where i.room = p_room and i.kind = 'blob' and i.payload = p_payload
+     and i.size = v_need and i.chunks = p_chunks
+     and not i.complete and not i.deleted and i.created_at >= now() - l.stall
+   limit 1;
+  if found then
+    return jsonb_build_object('id', v_id);
+  end if;
+  if not clipshare.make_space(p_room, v_need, l.min_keep) then
+    return jsonb_build_object('id', null, 'wait', 5);
+  end if;
+  -- One upload at a time checks and reserves disk space.
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('clipshare:disk', 0));
+  if clipshare.disk_used() + v_need > l.disk_quota then
+    return jsonb_build_object('id', null, 'wait', case when v_gc > 0 then 1 else 5 end);
+  end if;
   insert into clipshare.items (room, sender, kind, payload, size, chunks, complete)
-  values (p_room, left(coalesce(p_sender, ''), 64), 'blob', p_payload, p_size + p_chunks * 128, p_chunks, false)
+  values (p_room, left(coalesce(p_sender, ''), 64), 'blob', p_payload, v_need, p_chunks, false)
   returning id into v_id;
   return jsonb_build_object('id', v_id);
 end
@@ -350,12 +474,14 @@ set search_path = ''
 as $$
 declare
   v_chunk_max int;
+  v_stall     interval;
   v_item      record;
   v_bytes     bytea;
   v_stored    bigint;
+  v_old       bigint;
 begin
   perform clipshare.check_room(p_room);
-  select l.chunk_max into v_chunk_max from clipshare.limits() l;
+  select l.chunk_max, l.stall into v_chunk_max, v_stall from clipshare.limits() l;
   -- Keep freeing space while files arrive (before taking the row lock, so
   -- that chunks sent in parallel do this at the same time).
   perform clipshare.gc(interval '0.1 seconds');
@@ -370,7 +496,7 @@ begin
   if v_item.complete then
     raise exception 'upload already finished' using errcode = '22023';
   end if;
-  if v_item.created_at < now() - interval '2 hours' then
+  if v_item.created_at < now() - v_stall then
     raise exception 'upload not found' using errcode = 'P0001';  -- abandoned; gc() frees it
   end if;
   if p_idx is null or p_idx < 0 or p_idx >= v_item.chunks then
@@ -386,8 +512,18 @@ begin
   if v_stored + length(v_bytes) > v_item.size then
     raise exception 'upload is larger than announced' using errcode = '22001';
   end if;
+  -- Data is still arriving, so the upload is not abandoned (clip_file_finish
+  -- sets created_at to the time it finished).
+  if v_item.created_at < now() - interval '1 minute' then
+    update clipshare.items i set created_at = now() where i.id = p_id;
+  end if;
+  select length(c.data) into v_old from clipshare.chunks c where c.item_id = p_id and c.idx = p_idx;
   insert into clipshare.chunks (item_id, idx, data) values (p_id, p_idx, v_bytes)
   on conflict (item_id, idx) do update set data = excluded.data;
+  if v_old is not null then
+    -- A chunk sent twice: the first copy takes up disk space until VACUUM.
+    insert into clipshare.freed (bytes) values (v_old);
+  end if;
   return jsonb_build_object('ok', true);
 end
 $$;
@@ -417,7 +553,7 @@ begin
   if v_item.complete then
     return jsonb_build_object('id', p_id, 'seq', v_item.seq, 'created_at', v_item.created_at);
   end if;
-  if v_item.created_at < now() - interval '2 hours' then
+  if v_item.created_at < now() - (select l.stall from clipshare.limits() l) then
     raise exception 'upload not found' using errcode = 'P0001';  -- abandoned; gc() frees it
   end if;
   select count(*), coalesce(sum(length(c.data)), 0) into v_count, v_size
@@ -471,7 +607,7 @@ begin
   if not exists (select 1 from clipshare.items i
                   where i.id = p_id and i.room = p_room and not i.deleted
                     and i.created_at >= now() - (select l.retention from clipshare.limits() l)
-                    and (i.complete or i.created_at >= now() - interval '2 hours')) then
+                    and (i.complete or i.created_at >= now() - (select l.stall from clipshare.limits() l))) then
     return jsonb_build_object('ok', false);
   end if;
   perform clipshare.tombstone(p_id);
@@ -498,7 +634,7 @@ begin
   for v_id in select i.id from clipshare.items i
                where i.room = p_room and not i.deleted
                  and i.created_at >= now() - (select l.retention from clipshare.limits() l)
-                 and (i.complete or i.created_at >= now() - interval '2 hours') loop
+                 and (i.complete or i.created_at >= now() - (select l.stall from clipshare.limits() l)) loop
     perform clipshare.tombstone(v_id);
     v_n := v_n + 1;
   end loop;
@@ -534,4 +670,5 @@ notify pgrst, 'reload schema';
 
 -- Free space that is waiting to be freed, for a few seconds at most (the app
 -- frees the rest bit by bit as it is used).
-select 'PastePort backend installed' as status, clipshare.gc(interval '3 seconds') as cleanup_steps;
+select 'PastePort backend installed' as status, clipshare.gc(interval '3 seconds') as cleanup_steps,
+       pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(pg_catalog.current_database())) as database_size;

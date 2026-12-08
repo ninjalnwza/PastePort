@@ -725,7 +725,8 @@
   function uploadPlaceholder(file) {
     const node = el('article', 'item mine');
     const meta = el('div', 'meta');
-    meta.append(el('span', null, 'Sending...'));
+    const status = el('span', null, 'Sending...');
+    meta.append(status);
     const bubble = el('div', 'bubble');
     const f = el('div', 'file');
     f.append(el('span', 'icon', fileIcon(file.name, file.type)));
@@ -739,7 +740,7 @@
     scrollToBottom();
     const bar = addProgress(node);
     return {
-      progress: (p) => bar.set(p),
+      progress: (p, note) => { bar.set(p); status.textContent = note || 'Sending...'; },
       remove: () => { node.remove(); updateEmpty(); },
       fail: (msg, retry) => {
         node.classList.add('failed');

@@ -25,7 +25,7 @@ const VERCEL_JSON = path.resolve(__dirname, '..', 'vercel.json');
 const MOCK_KEY = 'sb_publishable_mock_key';
 const LIMITS = {
   maxText: 2 * 1024 * 1024,
-  maxFile: 50 * 1024 * 1024,
+  maxFile: 250 * 1024 * 1024,
   chunkMax: 1024 * 1024 + 4096,
 };
 const MIME = {
@@ -67,7 +67,8 @@ function pgTimestamp(date) {
 
 function createMockServer(options) {
   const opts = Object.assign({ key: MOCK_KEY, rpcDelayMs: 0, pg: false }, options);
-  const control = { wsEnabled: true, rejectAccessToken: false, failRpc: null };
+  // beginWait: answer that many clip_file_begin calls with "wait", like a full server.
+  const control = { wsEnabled: true, rejectAccessToken: false, failRpc: null, beginWait: 0 };
   let db;
   let pgRest = null;                      // set by listen() when opts.pg
   const stats = { rpc: {}, wsConnections: 0, joins: 0, broadcasts: 0 };
@@ -143,10 +144,16 @@ function createMockServer(options) {
         throw new PgError(400, '22001', 'file is too large (max ' + LIMITS.maxFile / 1048576 + ' MB)');
       }
       if (!(p_chunks >= 1 && p_chunks <= 100000)) throw new PgError(400, '22023', 'invalid chunk count');
+      const size = Number(p_size) + Number(p_chunks) * 128;
+      // The same call again (a retry) gets the same upload.
+      for (const it of db.items.values()) {
+        if (it.room === p_room && it.kind === 'blob' && !it.complete && !it.deleted && it.payload === String(p_payload)
+            && it.size === size && it.chunks === Number(p_chunks)) return { id: it.id };
+      }
       const item = {
         id: crypto.randomUUID(), room: p_room, seq: null, created_at: pgTimestamp(new Date()),
         sender: String(p_sender || '').slice(0, 64), kind: 'blob', payload: String(p_payload),
-        size: Number(p_size) + Number(p_chunks) * 128, chunks: Number(p_chunks), complete: false, deleted: false,
+        size, chunks: Number(p_chunks), complete: false, deleted: false,
       };
       db.items.set(item.id, item);
       db.chunks.set(item.id, new Map());
@@ -255,6 +262,10 @@ function createMockServer(options) {
       }, corsHeaders());
     }
     if (opts.rpcDelayMs) await new Promise((r) => setTimeout(r, opts.rpcDelayMs));
+    if (fn === 'clip_file_begin' && control.beginWait > 0) {
+      control.beginWait -= 1;
+      return sendJson(res, 200, { id: null, wait: 1 }, corsHeaders());
+    }
     if (control.failRpc && control.failRpc.fn === fn && control.failRpc.count > 0) {
       control.failRpc.count -= 1;
       return sendJson(res, control.failRpc.status, { code: 'XX000', details: null, hint: null, message: 'injected failure' }, corsHeaders());
@@ -447,6 +458,7 @@ function createMockServer(options) {
       if (!control.wsEnabled) dropAllSockets();
     } else if (what === 'config') {
       if (url.searchParams.has('rejectAccessToken')) control.rejectAccessToken = url.searchParams.get('rejectAccessToken') === '1';
+      if (url.searchParams.has('beginWait')) control.beginWait = Number(url.searchParams.get('beginWait')) || 0;
     } else if (what === 'reset') {
       await reset();
     } else if (what === 'fail') {

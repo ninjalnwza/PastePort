@@ -2,6 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "outputDirectory": "web",
+  "functions": {
+    "api/keepalive.js": { "includeFiles": "web/config.js", "maxDuration": 30 }
+  },
+  "crons": [
+    { "path": "/api/keepalive", "schedule": "17 4 * * *" }
+  ],
   "headers": [
     {
       "source": "/(.*)",

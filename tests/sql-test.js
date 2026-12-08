@@ -73,6 +73,7 @@ async function main() {
   const row = async (id) => (await db.query('select deleted, payload, size::int as size from clipshare.items where id = $1', [id])).rows[0];
   const age = (id, interval) => db.query('update clipshare.items set created_at = now() - $2::interval where id = $1', [id, interval]);
   const gc = (budget) => value('select clipshare.gc($1::interval) as v', [budget]);
+  const ledger = async () => (await db.query('select bytes::int as b from clipshare.freed order by at')).rows.map((r) => r.b);
   // Stand-in for gc() that frees nothing, as when it has not got to an item yet.
   const NO_GC = `create or replace function clipshare.gc(p_budget interval) returns int
                  language sql set search_path = '' as $$ select 0 $$;`;
@@ -98,8 +99,12 @@ async function main() {
     const tables = (await db.query(`select tablename, tableowner, rowsecurity from pg_tables where schemaname = 'clipshare' order by 1`)).rows;
     assert.deepStrictEqual(tables, [
       { tablename: 'chunks', tableowner: 'app_owner', rowsecurity: true },
+      { tablename: 'freed', tableowner: 'app_owner', rowsecurity: true },
       { tablename: 'items', tableowner: 'app_owner', rowsecurity: true },
     ]);
+    const toast = await value(`select reloptions as v from pg_class
+                                where oid = (select reltoastrelid from pg_class where oid = 'clipshare.chunks'::regclass)`);
+    assert.deepStrictEqual(toast, ['autovacuum_vacuum_threshold=500', 'autovacuum_vacuum_scale_factor=0'], 'file data is vacuumed promptly');
   });
 
   await test('the API roles can only call the clip_* functions', async () => {
@@ -109,7 +114,8 @@ async function main() {
       'clip_delete(text,uuid)', 'clip_clear(text)',
     ];
     const internal = [
-      'limits()', 'check_room(text)', 'lock_room(text)', 'tombstone(uuid)', 'gc(interval)', 'make_space(text,bigint)',
+      'limits()', 'check_room(text)', 'lock_room(text)', 'tombstone(uuid)', 'gc(interval)',
+      'make_space(text,bigint,interval)', 'disk_used()',
     ];
     await db.exec('create role nobody nologin');
     const can = (sql) => value('select ' + sql + ' as v');
@@ -117,7 +123,7 @@ async function main() {
       for (const f of api) assert.strictEqual(await can(`has_function_privilege('${role}', 'public.${f}', 'execute')`), true, role + ' ' + f);
       for (const f of internal) assert.strictEqual(await can(`has_function_privilege('${role}', 'clipshare.${f}', 'execute')`), false, role + ' ' + f);
       assert.strictEqual(await can(`has_schema_privilege('${role}', 'clipshare', 'usage')`), false);
-      for (const t of ['clipshare.items', 'clipshare.chunks']) {
+      for (const t of ['clipshare.items', 'clipshare.chunks', 'clipshare.freed']) {
         assert.strictEqual(await can(`has_table_privilege('${role}', '${t}', 'select,insert,update,delete,truncate')`), false, role + ' ' + t);
       }
       assert.strictEqual(await can(`has_sequence_privilege('${role}', 'clipshare.seq', 'usage,select,update')`), false);
@@ -181,7 +187,7 @@ async function main() {
     await rpcErr('clip_list', { p_room: A, p_bogus: 1 }, 404, 'PGRST202');
     await rpcErr('clip_delete', { p_room: A, p_id: 'not-a-uuid' }, 400, '22P02');
     const meta = { p_room: A, p_sender: '', p_payload: 'meta' };
-    await rpcErr('clip_file_begin', Object.assign({}, meta, { p_size: 50 * MB + 1, p_chunks: 51 }), 400, '22001', /file is too large \(max 50 MB\)/);
+    await rpcErr('clip_file_begin', Object.assign({}, meta, { p_size: 250 * MB + 1, p_chunks: 251 }), 400, '22001', /file is too large \(max 250 MB\)/);
     await rpcErr('clip_file_begin', Object.assign({}, meta, { p_size: -1, p_chunks: 1 }), 400, '22001');
     await rpcErr('clip_file_begin', Object.assign({}, meta, { p_size: 10, p_chunks: 0 }), 400, '22023', /invalid chunk count/);
     await rpcErr('clip_file_begin', Object.assign({}, meta, { p_payload: '', p_size: 10, p_chunks: 1 }), 400, '22023', /invalid file metadata/);
@@ -277,12 +283,22 @@ async function main() {
   });
 
   // Small limits so the quota code can be exercised.
-  await install(db, `
+  const smallLimits = (o = {}) => `
     create or replace function clipshare.limits(
-      out retention interval, out max_text int, out max_file bigint,
-      out chunk_max int, out room_quota bigint, out total_quota bigint)
+      out retention interval, out max_text int, out max_file bigint, out chunk_max int, out room_quota bigint,
+      out total_quota bigint, out disk_quota bigint, out min_keep interval, out stall interval)
     language sql immutable set search_path = '' as
-    $$ select interval '72 hours', 1000, 5000::bigint, 2000, 3000::bigint, 5000::bigint $$;`);
+    $$ select interval '72 hours', 1000, 5000::bigint, 2000, 3000::bigint, 5000::bigint,
+              ${o.disk || 1e12}::bigint, interval '${o.minKeep || '0'}', interval '2 hours' $$;`;
+  async function withLimits(o, fn) {
+    await install(db, smallLimits(o));
+    try {
+      await fn();
+    } finally {
+      await install(db, smallLimits());
+    }
+  }
+  await install(db, smallLimits());
   const txt = (n) => 'x'.repeat(n);
 
   await test('room quota: the oldest finished item in the room makes way, with a tombstone', async () => {
@@ -333,6 +349,59 @@ async function main() {
     await rpcErr('clip_file_begin', { p_room: E, p_sender: '', p_payload: 'm', p_size: 5001, p_chunks: 1 }, 400, '22001', /file is too large/);
   });
 
+  await test('a new file waits for items younger than min_keep instead of evicting them; text does not', () => withLimits({ minKeep: '5 minutes' }, async () => {
+    await rest.reset();
+    const A = room();
+    const f = await uploadFile(A, [Buffer.alloc(1000, 1)]);
+    const t = await rpc('clip_push', { p_room: A, p_sender: '', p_payload: txt(500) });
+    // 1500 in use + 1628 needed > 3000, and both items are too young to evict.
+    const args = { p_room: A, p_sender: '', p_payload: 'm2', p_size: 1500, p_chunks: 1 };
+    assert.deepStrictEqual(await rpc('clip_file_begin', args), { id: null, wait: 5 });
+    assert.deepStrictEqual(ids(await rpc('clip_list', { p_room: A })), [f.id, t.id], 'nothing was evicted');
+    await age(f.id, '6 minutes');
+    const { id } = await rpc('clip_file_begin', args);
+    assert.match(id, UUID_RE);
+    assert.deepStrictEqual(changes(await rpc('clip_list', { p_room: A, p_after: t.seq })), [[f.id, true]]);
+    // Text never waits: it evicts the oldest finished item, however young.
+    const p = await rpc('clip_push', { p_room: A, p_sender: '', p_payload: txt(900) });
+    assert.deepStrictEqual(changes(await rpc('clip_list', { p_room: A, p_after: t.seq })), [[f.id, true], [t.id, true], [p.id, false]]);
+    // Waiting only helps if something will make way.
+    await rpcErr('clip_file_begin', { p_room: room(), p_sender: '', p_payload: 'm', p_size: 5000, p_chunks: 1 }, 400, 'P0001', /room storage is full/);
+  }));
+
+  await test('a new file waits until deleted files have really freed their space on disk', () => withLimits({ disk: 4000 }, async () => {
+    await rest.reset();
+    const A = room();
+    const f = await uploadFile(A, [Buffer.alloc(1000, 1), Buffer.alloc(1000, 2)]);
+    const args = { p_room: A, p_sender: '', p_payload: 'm2', p_size: 2500, p_chunks: 2 };   // needs 2756
+    // f makes way in the room, but its 2000 bytes are still on disk.
+    assert.deepStrictEqual(await rpc('clip_file_begin', args), { id: null, wait: 5 });
+    assert.strictEqual((await row(f.id)).deleted, true);
+    // The next call frees them, but the space can only be reused after VACUUM.
+    assert.deepStrictEqual(await rpc('clip_file_begin', args), { id: null, wait: 1 });
+    assert.strictEqual(await chunkCount(f.id), 0);
+    assert.deepStrictEqual(await ledger(), [2000]);
+    // If no VACUUM shows up in the statistics, the space counts as free after 10 minutes.
+    await db.query(`update clipshare.freed set at = at - interval '11 minutes'`);
+    const { id } = await rpc('clip_file_begin', args);
+    assert.match(id, UUID_RE);
+    assert.deepStrictEqual(await ledger(), []);
+    // An upload in progress counts in full, whether its data has arrived or not.
+    const other = { p_room: room(), p_sender: '', p_payload: 'm3', p_size: 1600, p_chunks: 1 };   // 2756 + 1728 > 4000
+    assert.deepStrictEqual(await rpc('clip_file_begin', other), { id: null, wait: 5 });
+    await rpc('clip_file_chunk', { p_room: A, p_id: id, p_idx: 0, p_data: b64(Buffer.alloc(1250, 1)) });
+    assert.deepStrictEqual(await rpc('clip_file_begin', other), { id: null, wait: 5 });
+    // A chunk sent twice: the first copy stays on disk until VACUUM too.
+    await rpc('clip_file_chunk', { p_room: A, p_id: id, p_idx: 0, p_data: b64(Buffer.alloc(1250, 2)) });
+    assert.deepStrictEqual(await ledger(), [1250]);
+    await rpc('clip_delete', { p_room: A, p_id: id });
+    assert.deepStrictEqual(await rpc('clip_file_begin', other), { id: null, wait: 1 });
+    assert.deepStrictEqual(await ledger(), [1250, 1250]);
+    await db.exec('vacuum clipshare.chunks');
+    assert.match((await rpc('clip_file_begin', other)).id, UUID_RE);
+    assert.deepStrictEqual(await ledger(), []);
+  }));
+
   await test('quotas count only live items, so space gc() has yet to free never blocks or evicts', async () => {
     await rest.reset();
     await install(db, NO_GC);
@@ -358,10 +427,13 @@ async function main() {
 
   await test('re-running setup.sql restores the normal limits', async () => {
     const l = (await db.query(`select retention::text as retention, max_text, max_file::text as max_file, chunk_max,
-                                      room_quota::text as room_quota, total_quota::text as total_quota from clipshare.limits()`)).rows[0];
+                                      room_quota::text as room_quota, total_quota::text as total_quota,
+                                      disk_quota::text as disk_quota, min_keep::text as min_keep, stall::text as stall
+                                 from clipshare.limits()`)).rows[0];
     assert.deepStrictEqual(l, {
-      retention: '72:00:00', max_text: 2 * MB, max_file: String(50 * MB), chunk_max: MB + 4096,
-      room_quota: String(250 * MB), total_quota: String(380 * MB),
+      retention: '72:00:00', max_text: 2 * MB, max_file: String(250 * MB), chunk_max: MB + 4096,
+      room_quota: String(300 * MB), total_quota: String(300 * MB), disk_quota: String(350 * MB),
+      min_keep: '00:05:00', stall: '00:15:00',
     });
   });
 
@@ -377,7 +449,7 @@ async function main() {
     await age(old.id, '73 hours');
     await age(oldFile.id, '73 hours');
     await age(abandoned.id, '3 hours');
-    await age(slow.id, '1 hour');
+    await age(slow.id, '10 minutes');
     await rpc('clip_push', { p_room: room(), p_sender: '', p_payload: 'any push runs gc()' });
     const left = (await db.query('select id from clipshare.items where room = $1 order by id', [G])).rows.map((r) => r.id);
     assert.deepStrictEqual(left, [keep.id, slow.id].sort());
@@ -385,6 +457,34 @@ async function main() {
     assert.strictEqual(await chunkCount(abandoned.id), 0);
     await rpc('clip_file_chunk', { p_room: G, p_id: slow.id, p_idx: 0, p_data: b64(Buffer.alloc(10, 1)) });
     await rpc('clip_file_finish', { p_room: G, p_id: slow.id });
+  });
+
+  await test('an upload is abandoned once no chunk has arrived for 15 minutes', async () => {
+    await rest.reset();
+    const A = room();
+    const { id } = await rpc('clip_file_begin', { p_room: A, p_sender: '', p_payload: 'm', p_size: 20, p_chunks: 2 });
+    await age(id, '14 minutes');
+    await rpc('clip_file_chunk', { p_room: A, p_id: id, p_idx: 0, p_data: b64(Buffer.alloc(10, 1)) });
+    assert.strictEqual(await value(`select created_at > now() - interval '1 minute' as v from clipshare.items where id = $1`, [id]), true,
+      'each chunk keeps it alive');
+    await age(id, '16 minutes');
+    await rpcErr('clip_file_chunk', { p_room: A, p_id: id, p_idx: 1, p_data: b64(Buffer.alloc(10, 1)) }, 400, 'P0001', /upload not found/);
+    await gc('1 second');
+    assert.strictEqual(await itemExists(id), false);
+  });
+
+  await test('clip_file_begin called again with the same arguments returns the same upload', async () => {
+    await rest.reset();
+    const A = room();
+    const args = { p_room: A, p_sender: '', p_payload: 'm', p_size: 10, p_chunks: 1 };
+    const first = await rpc('clip_file_begin', args);
+    assert.deepStrictEqual(await rpc('clip_file_begin', args), first);
+    assert.strictEqual(await value('select count(*)::int as v from clipshare.items'), 1, 'the space is reserved once');
+    // Another file has another payload (random IV), and a finished upload is not reused.
+    assert.notStrictEqual((await rpc('clip_file_begin', Object.assign({}, args, { p_payload: 'm2' }))).id, first.id);
+    await rpc('clip_file_chunk', { p_room: A, p_id: first.id, p_idx: 0, p_data: b64(Buffer.alloc(10, 1)) });
+    await rpc('clip_file_finish', { p_room: A, p_id: first.id });
+    assert.notStrictEqual((await rpc('clip_file_begin', args)).id, first.id);
   });
 
   await test('deleting is quick; gc() frees the data later, one step at a time', async () => {

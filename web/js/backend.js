@@ -13,7 +13,7 @@
 
   const C = root.ClipCrypto;
   const CHUNK_SIZE = 1024 * 1024;          // plaintext bytes per file chunk
-  const MAX_FILE = 50 * 1024 * 1024;       // must match clipshare.limits()
+  const MAX_FILE = 250 * 1024 * 1024;      // must match clipshare.limits()
   const MAX_TEXT_B64 = 2 * 1024 * 1024;    // encrypted text payload (chars)
   const PARALLEL = 3;
   const POLL_LIVE_MS = 15000;              // realtime connected
@@ -581,7 +581,7 @@
 
     /**
      * Upload a Blob/File. meta: {name, mime?, src?, g?, gn?}
-     * onProgress(fraction 0..1)
+     * onProgress(fraction 0..1, note?) - note is set while the upload waits.
      */
     async sendFile(blob, meta, onProgress) {
       meta = meta || {};
@@ -593,9 +593,20 @@
       const body = { v: 1, t, from: this.deviceName, src: meta.src || 'drop', name: meta.name || blob.name || 'file', mime, size };
       if (meta.g) { body.g = meta.g; body.gn = meta.gn || 1; }
       const payload = await C.encryptJson(this.keys, body, 'meta');
-      const begin = await this.rpc.call('clip_file_begin', {
-        p_room: this.roomId, p_sender: this.deviceId, p_payload: payload, p_size: size, p_chunks: chunks,
-      });
+      // Asking again with the same arguments gives the same upload, so retries are safe.
+      const args = { p_room: this.roomId, p_sender: this.deviceId, p_payload: payload, p_size: size, p_chunks: chunks };
+      let begin = await this.rpc.call('clip_file_begin', args, { retries: 2 });
+      // A big file may have to wait until the items it replaces have been
+      // kept for a few minutes and their space is free on the server.
+      const giveUp = Date.now() + 30 * 60 * 1000;
+      while (begin && !begin.id && begin.wait) {
+        if (Date.now() > giveUp) throw new Error('The server is still freeing space. Try again in a few minutes.');
+        if (onProgress) onProgress(0, 'Waiting for space on the server...');
+        await sleep(Math.min(Math.max(Number(begin.wait) || 5, 1), 30) * 1000);
+        if (this.closed) throw new Error('Left the room');
+        begin = await this.rpc.call('clip_file_begin', args, { retries: 2 });
+      }
+      if (!begin || !begin.id) throw new Error('Could not start the upload');
       const id = begin.id;
       let done = 0;
       if (onProgress) onProgress(0);
@@ -632,7 +643,9 @@
       let done = 0;
       await mapLimit(item.chunks, PARALLEL, async (idx) => {
         const b64 = await this.rpc.call('clip_file_get', { p_room: this.roomId, p_id: item.id, p_idx: idx }, { timeout: 60000, retries: 3 });
-        parts[idx] = await C.decryptBytes(this.keys, C.base64ToBytes(b64), 'chunk:' + item.id + ':' + idx + ':' + item.chunks);
+        const part = await C.decryptBytes(this.keys, C.base64ToBytes(b64), 'chunk:' + item.id + ':' + idx + ':' + item.chunks);
+        // Into a Blob at once: the browser can keep big files out of memory.
+        parts[idx] = new Blob([part]);
         done += 1;
         if (onProgress) onProgress(done / item.chunks);
       });
@@ -642,7 +655,7 @@
     }
 
     _cacheBlob(id, blob) {
-      const LIMIT = 200 * 1024 * 1024;
+      const LIMIT = 300 * 1024 * 1024;
       if (blob.size > LIMIT) return;
       this._dropBlob(id);
       this.blobCache.set(id, blob);

@@ -145,7 +145,7 @@ class Rest {
 
   /** Delete all rooms (superuser). */
   reset() {
-    return this.serial(() => this.db.exec('truncate clipshare.chunks, clipshare.items'));
+    return this.serial(() => this.db.exec('truncate clipshare.chunks, clipshare.items, clipshare.freed'));
   }
 
   counts() {

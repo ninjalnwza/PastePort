@@ -29,7 +29,7 @@ different networks, VPNs and firewalls. No LAN, port forwarding or admin rights 
    - press **Ctrl+V** anywhere on the page: text, formatted text, screenshots, and files
      copied in File Explorer (Chrome/Edge)
    - type in the box and press **Enter** (Shift+Enter for a new line)
-   - drop files on the page or click the paperclip (up to 50 MB per file; zip folders first)
+   - drop files on the page or click the paperclip (up to 250 MB per file; zip folders first)
    - click **Send clipboard**
 4. On the other computer text and images are put on the clipboard automatically, so
    just press Ctrl+V in any program. Files are downloaded automatically. Everything also
@@ -94,7 +94,10 @@ are allowed in the project's Realtime settings. That is the default.
 ### 2. Deploy the website (Vercel)
 
 [`vercel.json`](vercel.json) publishes only the `web` folder (there is no build step)
-and adds security headers, including a strict Content-Security-Policy.
+and adds security headers, including a strict Content-Security-Policy. It also sets up a
+daily [Vercel Cron Job](https://vercel.com/docs/cron-jobs) that calls
+[`api/keepalive.js`](api/keepalive.js). Free Supabase projects are paused after a week
+without requests, and this keeps yours awake even when nobody uses the app.
 
 Option A, with the CLI from the project folder:
 
@@ -114,7 +117,8 @@ repository root.
 
 Open the resulting `https://<name>.vercel.app` on both computers. Any other static
 host that serves `web/` over HTTPS also works. HTTPS is required for the clipboard API
-and for installing as an app. Other hosts won't apply the `vercel.json` headers, though.
+and for installing as an app. Other hosts won't apply the `vercel.json` headers or run
+the keep-alive, though.
 
 If you use a custom Supabase domain, add it to `connect-src` in `vercel.json`.
 
@@ -145,16 +149,25 @@ Defaults, set in `clipshare.limits()` in `setup.sql` (edit and re-run to change)
 |---|---|
 | Retention | 72 hours |
 | Text item | 2 MB (encrypted size) |
-| File | 50 MB |
-| Storage per room | 250 MB |
-| Storage for all rooms | 380 MB (the free database is 500 MB) |
+| File | 250 MB |
+| Storage per room | 300 MB |
+| Storage for all rooms | 300 MB |
+| Disk space for files, including deleted data not yet reclaimed | 350 MB (the free database is 500 MB) |
 
-When a quota is full, the oldest finished items are removed to make room. Unfinished
-uploads are cleaned up after 2 hours. Removed and expired data disappears from the app
-at once; the database frees its space bit by bit as the app is used.
+When a quota is full, the oldest finished items are removed to make room. A new file only
+replaces items that are at least 5 minutes old, so the other computer has time to
+download them. Until then, and until the database has really freed the space, the upload
+shows **Waiting for space on the server...** and then starts by itself. With 250 MB files
+that means one big file at a time, and a few minutes' wait before the next one. Text never
+waits. Uploads that stop for 15 minutes are cleaned up. Removed and expired data
+disappears from the app at once; the database frees its space bit by bit as the app is used.
 
-Free Supabase projects are paused after a period of inactivity. Restore the project from
-the dashboard if the app suddenly can't connect.
+The free Supabase plan includes 5 GB of downloads (egress) a month, which is about 15
+downloads of a 250 MB file.
+
+Free Supabase projects are paused after a week without requests. The keep-alive job
+prevents that. If the project is paused anyway (the app suddenly can't connect), click
+**Restore project** in the Supabase dashboard; the data and setup are kept.
 
 ## Troubleshooting
 
@@ -164,6 +177,8 @@ the dashboard if the app suddenly can't connect.
 | "Invalid API key" / 401 errors | Use the project URL and the *publishable* (or anon) key of the same project. |
 | Errors about missing `clip_*` functions | Run `supabase/setup.sql` in the SQL Editor. |
 | "Could not send: canceling statement due to statement timeout" | Run the latest `supabase/setup.sql` in the SQL Editor. Older versions freed expired files all at once, which could take longer than Supabase allows. |
+| A file stays on "Waiting for space on the server..." | Normal after another big file: it starts by itself once there is space, usually within a few minutes. It gives up after 30 minutes; delete old files in the room to make space sooner. |
+| Nothing connects, every request fails | The Supabase project was paused. Restore it in the Supabase dashboard. |
 | Always "Connected (polling)" | WebSockets are blocked by a proxy/firewall, or public Realtime channels are disabled. It still works, with a few seconds of delay. |
 | Received text isn't on the clipboard | Switch to the PastePort window. Browsers only allow clipboard writes in a focused window. |
 | "Send clipboard" / auto-send does nothing | Allow the browser's clipboard permission for the site (lock icon in the address bar). |
@@ -178,7 +193,8 @@ web/                 the app: static HTML/CSS/JS, installable (PWA)
   js/app.js          UI, clipboard, paste/drop, settings
   js/qr.js           QR code generator for the invite link
 supabase/setup.sql   database schema, functions, limits, permissions
-vercel.json          publishing + security headers
+api/keepalive.js     daily Vercel Cron job that keeps the Supabase project awake
+vercel.json          publishing, security headers, the keep-alive schedule
 tests/               automated tests and a local mock backend
 ```
 

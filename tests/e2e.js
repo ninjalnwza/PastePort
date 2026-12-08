@@ -194,6 +194,17 @@ async function main() {
       assert.match(await itemWith(B.page, 'report.bin').textContent(), /2\.5 MB/);
     });
 
+    await step('a file waits while the server frees space, then goes through', async () => {
+      await fetch(url + '/__mock/config?beginWait=2');
+      const file = path.join(tmp, 'after-wait.txt');
+      fs.writeFileSync(file, 'sent once there was space');
+      await A.page.setInputFiles('#file-input', file);
+      await A.page.locator('#uploads .item', { hasText: 'Waiting for space on the server' }).waitFor({ timeout: 10000 });
+      await itemWith(B.page, 'after-wait.txt').waitFor({ timeout: 20000 });
+      await A.page.waitForFunction(() => !document.querySelector('#uploads > *'));
+      assert.strictEqual(await itemWith(A.page, 'after-wait.txt').count(), 1);
+    });
+
     await step('pasted screenshot shows a preview and lands on the other clipboard as PNG', async () => {
       const pngSha = await B.page.evaluate(async () => {
         const c = document.createElement('canvas');
