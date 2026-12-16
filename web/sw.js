@@ -1,10 +1,10 @@
 // Network-first service worker: always loads the newest app when online and
 // falls back to the cached copy when offline. Only same-origin GETs are handled;
-// API traffic to Supabase is never cached.
-const CACHE = 'clipshare-v2';
+// API traffic (Supabase and our own /api/) is never cached.
+const CACHE = 'clipshare-v3';
 const SHELL = [
   './', 'index.html', 'style.css', 'config.js', 'manifest.webmanifest',
-  'js/crypto.js', 'js/backend.js', 'js/qr.js', 'js/app.js', 'icons/icon-192.png', 'icons/icon-512.png',
+  'js/crypto.js', 'js/backend.js', 'js/p2p.js', 'js/qr.js', 'js/app.js', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
 self.addEventListener('install', (event) => {
@@ -23,6 +23,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
   event.respondWith(
     fetch(req)
       .then((res) => {

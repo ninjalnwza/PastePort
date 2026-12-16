@@ -291,6 +291,8 @@ function createMockServer(options) {
     if (pathname === '/config.js') {
       const body = 'window.CLIPSHARE_CONFIG = window.CLIPSHARE_CONFIG || ' + JSON.stringify({
         supabaseUrl: 'http://' + req.headers.host, supabaseKey: opts.key,
+        // Direct transfers between two local browsers need no STUN/TURN server.
+        iceServers: [],
       }) + ';\n';
       res.writeHead(200, siteHeaders(pathname, { 'Content-Type': MIME['.js'], 'Cache-Control': 'no-store' }));
       res.end(body);

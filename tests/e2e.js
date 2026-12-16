@@ -16,7 +16,7 @@ const os = require('os');
 const path = require('path');
 const { chromium, devices } = require('playwright-core');
 const { createMockServer } = require('./mock-server');
-const { fakeClipboard, presetName } = require('./page-helpers');
+const { fakeClipboard, presetName, directTransferHooks } = require('./page-helpers');
 const { decodeQr } = require('./qr-decode');
 
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -30,6 +30,8 @@ async function main() {
   const browser = await chromium.launch({
     channel: process.env.PW_CHANNEL || 'chrome',
     headless: !process.env.HEADED,
+    // Direct transfers: let the two local browsers connect over plain host addresses.
+    args: ['--disable-features=WebRtcHideLocalIpsWithMdns', '--allow-loopback-in-peer-connection'],
   });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clipshare-e2e-'));
   const pageErrors = [];
@@ -39,6 +41,7 @@ async function main() {
     const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1000, height: 760 }, ...extra });
     await ctx.addInitScript(fakeClipboard);
     await ctx.addInitScript(presetName, name);
+    await ctx.addInitScript(directTransferHooks);
     const page = await ctx.newPage();
     page.on('pageerror', (e) => pageErrors.push(name + ': ' + e.message));
     page.on('console', (m) => { if (m.type() === 'error') pageErrors.push(name + ' console: ' + m.text()); });
@@ -349,6 +352,148 @@ async function main() {
       await failed.locator('button', { hasText: 'Retry' }).click();
       await itemWith(B.page, 'notes.txt').waitFor({ timeout: 5000 });
       assert.strictEqual(await A.page.locator('#uploads > *').count(), 0);
+    });
+
+    // ---- Direct transfers (browser to browser), used for files over the server limit.
+    // p2pMinSize = 1 makes A send every file directly, so small files can test it.
+    const direct = (page, name) => page.locator('#uploads .item.p2p', { hasText: name });
+    const statusOf = (card, text) => card.locator('.p2p-status', { hasText: text });
+    const picked = (page, name) => page.evaluate((n) => window.__picker.files[n] || null, name);
+    async function sendDirectFile(name, bytes) {
+      const data = crypto.randomBytes(bytes);
+      const file = path.join(tmp, name);
+      fs.writeFileSync(file, data);
+      await A.page.setInputFiles('#file-input', file);
+      return sha256(data);
+    }
+    async function dismissBoth(name) {
+      for (const page of [A.page, B.page]) {
+        const card = direct(page, name);
+        await card.locator('button', { hasText: 'Dismiss' }).click();
+        await card.waitFor({ state: 'detached', timeout: 5000 });
+      }
+    }
+
+    await step('direct transfer: a big file goes browser to browser, is saved where the user picks, never stored', async () => {
+      await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; });
+      const begins = server.stats.rpc.clip_file_begin || 0;
+      const hash = await sendDirectFile('big-video.bin', 5 * 1024 * 1024);
+      const out = direct(A.page, 'big-video.bin');
+      await statusOf(out, 'Waiting for PC-B to accept').waitFor({ timeout: 10000 });
+      const inc = direct(B.page, 'big-video.bin');
+      await statusOf(inc, 'not stored on the server').waitFor({ timeout: 10000 });
+      assert.match(await inc.textContent(), /PC-A[\s\S]*5\.0 MB/);
+      await inc.locator('button', { hasText: 'Save' }).click();
+      await statusOf(inc, 'Saved as big-video.bin').waitFor({ timeout: 90000 });
+      const saved = await picked(B.page, 'big-video.bin');
+      assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', 5 * 1024 * 1024, hash]);
+      await statusOf(out, 'Received by PC-B').waitFor({ timeout: 10000 });
+      assert.strictEqual(await out.getAttribute('data-state'), 'done');
+      assert.strictEqual(server.stats.rpc.clip_file_begin || 0, begins, 'the file went through the server');
+      assert.strictEqual(await itemWith(A.page, 'big-video.bin').count(), 0);
+      assert.strictEqual(await itemWith(B.page, 'big-video.bin').count(), 0);
+      await dismissBoth('big-video.bin');
+    });
+
+    await step('direct transfer: declining tells the sender', async () => {
+      await sendDirectFile('not-wanted.bin', 256 * 1024);
+      const inc = direct(B.page, 'not-wanted.bin');
+      await inc.locator('button', { hasText: 'Decline' }).click();
+      await inc.waitFor({ state: 'detached', timeout: 5000 });
+      const out = direct(A.page, 'not-wanted.bin');
+      await statusOf(out, 'Declined').waitFor({ timeout: 10000 });
+      assert.strictEqual(await picked(B.page, 'not-wanted.bin'), null);
+      await out.locator('button', { hasText: 'Dismiss' }).click();
+      await out.waitFor({ state: 'detached', timeout: 5000 });
+    });
+
+    await step('direct transfer: Leave asks first; the sender cancels halfway and the partial file is discarded', async () => {
+      await B.page.evaluate(() => { window.__picker.delay = 200; });
+      await sendDirectFile('cancel-me.bin', 40 * 1024 * 1024);
+      const inc = direct(B.page, 'cancel-me.bin');
+      await inc.locator('button', { hasText: 'Save' }).click();
+      const out = direct(A.page, 'cancel-me.bin');
+      await out.locator('.p2p-line', { hasText: 'PC-B' }).filter({ hasText: /\d+%/ }).waitFor({ timeout: 30000 });
+      await B.page.waitForFunction(() => (window.__picker.files['cancel-me.bin'] || {}).size > 0);
+      let asked = '';
+      A.page.once('dialog', (d) => { asked = d.message(); d.dismiss(); });
+      await A.page.click('#leave-btn');
+      assert.match(asked, /direct file transfer is still running/);
+      assert.strictEqual(await A.page.isVisible('#room'), true);
+      await out.locator('button', { hasText: 'Cancel' }).click();
+      await statusOf(out, 'Cancelled').waitFor({ timeout: 5000 });
+      await statusOf(inc, 'Cancelled by the sender').waitFor({ timeout: 10000 });
+      await B.page.waitForFunction(() => (window.__picker.files['cancel-me.bin'] || {}).state === 'aborted', null, { timeout: 10000 });
+      await B.page.evaluate(() => { window.__picker.delay = 0; });
+      await dismissBoth('cancel-me.bin');
+    });
+
+    await step('direct transfer: the receiver cancels, then Try again resumes where it stopped', async () => {
+      await B.page.evaluate(() => { window.__picker.delay = 150; });
+      const hash = await sendDirectFile('resume-me.bin', 40 * 1024 * 1024);
+      const inc = direct(B.page, 'resume-me.bin');
+      await inc.locator('button', { hasText: 'Save' }).click();
+      await B.page.waitForFunction(() => (window.__picker.files['resume-me.bin'] || {}).size >= 4 * 1048576, null, { timeout: 60000 });
+      await inc.locator('button', { hasText: 'Cancel' }).click();
+      await statusOf(inc, 'Stopped: Cancelled').waitFor({ timeout: 5000 });
+      const out = direct(A.page, 'resume-me.bin');
+      await out.locator('.p2p-line', { hasText: 'Cancelled by the other device' }).waitFor({ timeout: 10000 });
+      await B.page.waitForFunction(() => (window.__picker.files['resume-me.bin'] || {}).pending === 0, null, { timeout: 10000 });
+      const before = await picked(B.page, 'resume-me.bin');
+      const picks = await B.page.evaluate(() => window.__picker.picks);
+      await B.page.evaluate(() => { window.__picker.delay = 0; });
+      await inc.locator('button', { hasText: 'Try again' }).click();
+      await statusOf(inc, 'Saved as resume-me.bin').waitFor({ timeout: 120000 });
+      const saved = await picked(B.page, 'resume-me.bin');
+      assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', 40 * 1024 * 1024, hash]);
+      assert.strictEqual(saved.log[before.log.length], before.size, 'did not resume at the right place');
+      assert.strictEqual(await B.page.evaluate(() => window.__picker.picks), picks, 'asked where to save again');
+      await statusOf(out, 'Received by PC-B').waitFor({ timeout: 10000 });
+      await dismissBoth('resume-me.bin');
+    });
+
+    await step('direct transfer: survives a dropped connection and carries on', async () => {
+      await B.page.evaluate(() => { window.__picker.delay = 100; });
+      const hash = await sendDirectFile('flaky-network.bin', 40 * 1024 * 1024);
+      const inc = direct(B.page, 'flaky-network.bin');
+      await inc.locator('button', { hasText: 'Save' }).click();
+      await B.page.waitForFunction(() => (window.__picker.files['flaky-network.bin'] || {}).size >= 4 * 1048576, null, { timeout: 60000 });
+      const pcs = await B.page.evaluate(() => window.__pcs.length);
+      await A.page.evaluate(() => { for (const pc of window.__pcs) pc.close(); });
+      await B.page.evaluate(() => { window.__picker.delay = 0; });
+      await statusOf(inc, 'Saved as flaky-network.bin').waitFor({ timeout: 120000 });
+      const saved = await picked(B.page, 'flaky-network.bin');
+      assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', 40 * 1024 * 1024, hash]);
+      assert.ok(await B.page.evaluate(() => window.__pcs.length) > pcs, 'did not reconnect');
+      assert.strictEqual(saved.log.filter((at) => at === 0).length, 1, 'started over instead of resuming');
+      await statusOf(direct(A.page, 'flaky-network.bin'), 'Received by PC-B').waitFor({ timeout: 10000 });
+      await dismissBoth('flaky-network.bin');
+    });
+
+    await step('direct transfer without a save dialog: kept in browser storage, then downloaded', async () => {
+      await B.page.evaluate(() => { delete window.showSaveFilePicker; });
+      const hash = await sendDirectFile('no-dialog.bin', 3 * 1024 * 1024);
+      const inc = direct(B.page, 'no-dialog.bin');
+      const dlPromise = B.page.waitForEvent('download', { timeout: 90000 });
+      await inc.locator('button', { hasText: 'Download' }).click();
+      const dl = await dlPromise;
+      assert.strictEqual(dl.suggestedFilename(), 'no-dialog.bin');
+      const file = path.join(tmp, 'no-dialog-downloaded.bin');
+      await dl.saveAs(file);
+      assert.strictEqual(sha256(fs.readFileSync(file)), hash);
+      await statusOf(inc, 'Saved to Downloads').waitFor({ timeout: 5000 });
+      assert.strictEqual(await inc.locator('button', { hasText: 'Download again' }).count(), 1);
+      const stored = await B.page.evaluate(async () => {
+        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('pasteport-transfers');
+        const names = [];
+        for await (const [n] of dir.entries()) names.push(n);
+        return names;
+      });
+      assert.ok(stored.some((n) => n.endsWith('-no-dialog.bin')), 'not in browser storage: ' + stored);
+      await statusOf(direct(A.page, 'no-dialog.bin'), 'Received by PC-B').waitFor({ timeout: 10000 });
+      await dismissBoth('no-dialog.bin');
+      await B.page.evaluate(() => { window.showSaveFilePicker = window.__picker.fn; });
+      await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; });
     });
 
     await step('clear room empties both feeds', async () => {

@@ -195,6 +195,17 @@ kbd {
 .progress { height: 4px; background: var(--border); border-radius: 2px; margin-top: 8px; overflow: hidden; }
 .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
 .item.failed .bubble { border-color: var(--danger); }
+.item.p2p .bubble { min-width: min(320px, 100%); }
+.p2p-status { margin-top: 8px; font-size: .88em; color: var(--muted); }
+.item.p2p[data-state="saved"] .p2p-status, .item.p2p[data-state="done"] .p2p-status { color: var(--ok); }
+.item.p2p[data-state="failed"] .p2p-status { color: var(--danger); }
+.item.p2p[data-state="failed"] .bubble { border-color: var(--danger); }
+.p2p-lines { display: grid; gap: 2px; margin-top: 4px; font-size: .85em; }
+.p2p-lines:empty { display: none; }
+.p2p-line { display: flex; justify-content: space-between; gap: 12px; }
+.p2p-line .who { font-weight: 600; }
+.p2p-line .who:empty { display: none; }
+.p2p-line .what { color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .composer {
   display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px;

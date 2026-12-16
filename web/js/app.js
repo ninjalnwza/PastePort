@@ -4,6 +4,7 @@
 
   const C = window.ClipCrypto;
   const B = window.ClipBackend;
+  const P = window.ClipP2P;
   const cfg = window.CLIPSHARE_CONFIG || {};
   const $ = (s) => document.querySelector(s);
 
@@ -45,7 +46,15 @@
   function formatBytes(n) {
     if (n < 1024) return n + ' B';
     if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
-    return (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+    if (n < 1073741824) return (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+    return (n / 1073741824).toFixed(n < 10737418240 ? 1 : 0) + ' GB';
+  }
+
+  function formatDuration(sec) {
+    const s = Math.max(1, Math.round(sec));
+    if (s < 60) return s + ' s';
+    if (s < 3600) return Math.round(s / 60) + ' min';
+    return Math.floor(s / 3600) + ' h ' + Math.round((s % 3600) / 60) + ' min';
   }
 
   function formatTime(ts) {
@@ -106,6 +115,7 @@
     deviceId: store.get('deviceId', null),
     settings: null,
     room: null,
+    hub: null,              // direct transfers (p2p.js)
     pending: null,
     lastClipHash: session.get('lastClipHash'),
     urls: new Map(),        // item id -> object URL (image previews)
@@ -327,6 +337,7 @@
       deviceId: state.deviceId, deviceName: state.settings.deviceName, client: 'web',
     });
     state.room = room;
+    startHub(room);
     const mine = (fn) => (...args) => { if (state.room === room) fn(...args); };
     room.on('add', mine(onAdd));
     room.on('remove', mine(onRemove));
@@ -345,6 +356,7 @@
   }
 
   function leaveRoom(keepLast) {
+    stopHub();
     if (state.room) state.room.close();
     state.room = null;
     clearPending();
@@ -646,15 +658,17 @@
   // ---------------------------------------------------------------------------
   // Receiving
   // ---------------------------------------------------------------------------
-  function notify(item) {
+  function showNotification(title, body, tag) {
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
     if (document.hasFocus()) return;
     try {
-      const n = new Notification('PastePort: from ' + item.from, {
-        body: preview(item), tag: 'clipshare', icon: 'icons/icon-192.png',
-      });
+      const n = new Notification(title, { body, tag: tag || 'clipshare', icon: 'icons/icon-192.png' });
       n.onclick = () => { window.focus(); n.close(); };
     } catch (_) { /* ignore */ }
+  }
+
+  function notify(item) {
+    showNotification('PastePort: from ' + item.from, preview(item), 'clipshare');
   }
 
   async function handleIncoming(item) {
@@ -768,8 +782,14 @@
   async function sendFiles(files, src) {
     const room = state.room;
     if (!room || !files.length) return;
-    const g = files.length > 1 ? B.randomHex(6) : '';
+    const min = p2pMinSize();
+    const stored = [];
     for (const file of files) {
+      if (file.size >= min) sendDirect(file, src);
+      else stored.push(file);
+    }
+    const g = stored.length > 1 ? B.randomHex(6) : '';
+    for (const file of stored) {
       if (file.size > B.MAX_FILE) {
         toast(file.name + ' is larger than ' + (B.MAX_FILE / 1048576) + ' MB', 'error');
         continue;
@@ -777,7 +797,7 @@
       const name = niceName(file, src);
       const ph = uploadPlaceholder({ name, type: file.type, size: file.size });
       try {
-        await room.sendFile(file, { name, mime: file.type, src, g, gn: files.length }, ph.progress);
+        await room.sendFile(file, { name, mime: file.type, src, g, gn: stored.length }, ph.progress);
         ph.remove();
         if (src === 'clip' && /^image\//.test(file.type)) setLastClipHash(await clipHash({ image: file }));
       } catch (e) {
@@ -851,6 +871,283 @@
 
   function draggingFiles(e) {
     return !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Direct transfers: files too big for the server go browser to browser (p2p.js)
+  // ---------------------------------------------------------------------------
+  const RECV_ACTIVE = new Set(['connecting', 'receiving', 'reconnecting']);
+  const wake = { lock: null, busy: false, again: false };
+
+  function p2pMinSize() {
+    const n = Number(cfg.p2pMinSize);
+    return n > 0 ? n : B.MAX_FILE + 1;
+  }
+
+  function startHub(room) {
+    if (!P) return null;
+    const hub = new P.Hub(room, cfg);
+    state.hub = hub;
+    const mine = (fn) => (...args) => { if (state.hub === hub) fn(...args); };
+    hub.on('offer', mine(renderIncoming));
+    hub.on('busy', mine(syncWakeLock));
+    return hub;
+  }
+
+  function stopHub() {
+    const hub = state.hub;
+    state.hub = null;
+    if (hub) hub.close();
+    syncWakeLock();
+  }
+
+  /** Asks before an action that would stop a running direct transfer. */
+  function busyConfirm(question) {
+    return !(state.hub && state.hub.busy) || confirm('A direct file transfer is still running. ' + question);
+  }
+
+  /** Keeps the screen (and so the computer) awake while a transfer runs. */
+  async function syncWakeLock() {
+    if (wake.busy) { wake.again = true; return; }
+    wake.busy = true;
+    try {
+      do {
+        wake.again = false;
+        const want = !!(state.hub && state.hub.busy) && document.visibilityState === 'visible';
+        if (want && !wake.lock && navigator.wakeLock) {
+          try {
+            const lock = await navigator.wakeLock.request('screen');
+            wake.lock = lock;
+            lock.addEventListener('release', () => { if (wake.lock === lock) wake.lock = null; });
+          } catch (_) { /* not allowed */ }
+        } else if (!want && wake.lock) {
+          const lock = wake.lock;
+          wake.lock = null;
+          try { await lock.release(); } catch (_) { /* ignore */ }
+        }
+      } while (wake.again);
+    } finally {
+      wake.busy = false;
+    }
+  }
+
+  function sendDirect(file, src) {
+    if (!state.hub || !P.supported()) {
+      toast(file.name + ' is larger than ' + (B.MAX_FILE / 1048576) + ' MB, and this browser cannot send files directly.', 'error', 8000);
+      return;
+    }
+    renderOutgoing(state.hub.send(file, niceName(file, src)));
+  }
+
+  function listNames(names) {
+    const u = Array.from(new Set(names));
+    if (u.length <= 1) return u[0] || '';
+    return u.slice(0, -1).join(', ') + ' and ' + u[u.length - 1];
+  }
+
+  function percent(bytes, size) {
+    return Math.floor(size ? (bytes / size) * 100 : 100) + '%';
+  }
+
+  function progressText(bytes, size, meter) {
+    const parts = [percent(bytes, size)];
+    const rate = meter ? meter.rate() : 0;
+    if (rate > 0) {
+      parts.push(formatBytes(Math.round(rate)) + '/s');
+      if (size > bytes) parts.push(formatDuration((size - bytes) / rate) + ' left');
+    }
+    return parts.join(' \u00B7 ');
+  }
+
+  function directCard(mine, name, mime, size) {
+    const node = el('article', 'item p2p' + (mine ? ' mine' : ''));
+    const meta = el('div', 'meta');
+    const bubble = el('div', 'bubble');
+    const f = el('div', 'file');
+    f.append(el('span', 'icon', fileIcon(name, mime)));
+    const info = el('div');
+    info.append(el('div', 'name', name), el('div', 'size', formatBytes(size)));
+    f.appendChild(info);
+    const status = el('div', 'p2p-status');
+    const lines = el('div', 'p2p-lines');
+    const bar = el('div', 'progress');
+    const fill = el('div');
+    bar.appendChild(fill);
+    bar.hidden = true;
+    bubble.append(f, status, lines, bar);
+    const actions = el('div', 'actions');
+    node.append(meta, bubble, actions);
+    $('#uploads').appendChild(node);
+    updateEmpty();
+    scrollToBottom();
+    let actionKey = null;
+    return {
+      node,
+      meta,
+      set(text, st) { status.textContent = text; node.dataset.state = st; },
+      setLines(list) {
+        lines.textContent = '';
+        for (const [who, what] of list) {
+          const row = el('div', 'p2p-line');
+          row.append(el('span', 'who', who), el('span', 'what', what));
+          lines.appendChild(row);
+        }
+      },
+      progress(p) {
+        bar.hidden = p == null;
+        if (p != null) fill.style.width = Math.round(p * 100) + '%';
+      },
+      /** Rebuilds the buttons only when `key` changes, so they don't move under the mouse. */
+      actions(key, build) {
+        if (key === actionKey) return;
+        actionKey = key;
+        actions.textContent = '';
+        build(actions);
+      },
+      remove() { node.remove(); updateEmpty(); },
+    };
+  }
+
+  function receiverLine(o, r) {
+    switch (r.state) {
+      case 'connecting': return 'Connecting...';
+      case 'sending': return progressText(r.bytes, o.size, r.meter);
+      case 'reconnecting': return 'Reconnecting... ' + percent(r.bytes, o.size);
+      case 'saved': return 'Received';
+      case 'declined': return 'Declined';
+      case 'failed': return 'Stopped: ' + (r.error || 'failed');
+      default: return r.error || 'Cancelled';
+    }
+  }
+
+  function renderOutgoing(o) {
+    const hub = state.hub;
+    const card = directCard(true, o.name, o.mime, o.size);
+    card.meta.append(el('span', 'from', 'You (' + state.settings.deviceName + ')'), el('span', 'tag', 'direct'));
+    const render = () => {
+      if (o.removed) { card.remove(); return; }
+      const room = state.room;
+      const recs = o.receivers();
+      const saved = recs.filter((r) => r.state === 'saved').map((r) => r.name);
+      const sending = recs.filter((r) => r.state === 'connecting' || r.state === 'sending' || r.state === 'reconnecting');
+      const got = saved.length ? 'Received by ' + listNames(saved) + '. ' : '';
+      let text;
+      if (o.state === 'open') {
+        const others = room ? (room.peers || []).filter((p) => !p.self) : [];
+        const waiting = o.waitingFor();
+        if (!room || !room.realtimeJoined) text = 'Waiting for a live connection to the room...';
+        else if (sending.length) text = got + 'Sending directly. Keep this page open.';
+        else if (!others.length) text = got + 'Waiting for another device to join this room. Keep this page open.';
+        else if (waiting.length) text = got + 'Waiting for ' + listNames(waiting) + ' to accept. Keep this page open.';
+        else text = got + 'Keep this page open.';
+      } else if (o.state === 'done') {
+        text = saved.length ? 'Received by ' + listNames(saved) : 'Declined';
+      } else if (o.error) {
+        text = 'Stopped: ' + o.error;
+      } else {
+        text = saved.length ? got + 'Stopped sharing.' : 'Cancelled';
+      }
+      card.set(text, o.state);
+      card.setLines(recs.filter((r) => r.state !== 'waiting').map((r) => [r.name, receiverLine(o, r)]));
+      const best = sending.filter((r) => r.state === 'sending').reduce((m, r) => Math.max(m, r.bytes), -1);
+      card.progress(best >= 0 ? (o.size ? best / o.size : 1) : null);
+      card.actions(o.state + (saved.length ? '+' : ''), (box) => {
+        if (o.state === 'open') {
+          box.append(button(saved.length ? 'Stop sharing' : 'Cancel', 'danger', () => o.cancel(),
+            saved.length ? 'Stop offering this file to the other devices' : 'Stop sending this file'));
+        } else {
+          box.append(button('Dismiss', '', () => o.dismiss()));
+        }
+      });
+    };
+    o.on('update', () => { if (state.hub === hub) render(); });
+    render();
+  }
+
+  function renderIncoming(inc) {
+    const hub = state.hub;
+    const card = directCard(false, inc.name, inc.mime, inc.size);
+    card.meta.append(el('span', 'from', inc.sender), el('span', 'tag', 'direct'));
+    let opening = false;
+    let downloaded = false;
+
+    // Must run inside the click: the save dialog needs it.
+    const pick = (btn) => {
+      if (opening) return;
+      let p;
+      try { p = P.openSink(inc.name, inc.size, inc.mime); } catch (e) { p = Promise.reject(e); }
+      opening = true;
+      if (btn) btn.disabled = true;
+      p.then((sink) => {
+        if (!sink) return;
+        if (state.hub !== hub) { sink.abort(); return; }
+        if (!inc.accept(sink)) toast('That file is no longer available', 'error');
+      }, (e) => {
+        toast('Could not save: ' + e.message, 'error', 8000);
+      }).then(() => {
+        opening = false;
+        if (btn) btn.disabled = false;
+      });
+    };
+
+    const render = () => {
+      const s = inc.state;
+      if (s === 'declined' || s === 'withdrawn' || s === 'dismissed') { card.remove(); return; }
+      let text;
+      let line = '';
+      switch (s) {
+        case 'offered':
+          text = P.supported()
+            ? 'Sent directly from ' + inc.sender + ', not stored on the server. Keep this page open until it finishes.'
+            : 'This browser cannot receive direct transfers. Open this room in Chrome, Edge or Firefox.';
+          break;
+        case 'connecting': text = 'Connecting to ' + inc.sender + '...'; break;
+        case 'receiving':
+          text = 'Receiving directly. Keep this page open.';
+          line = progressText(inc.bytes, inc.size, inc.meter);
+          break;
+        case 'reconnecting': text = 'Connection lost. Reconnecting... (' + percent(inc.bytes, inc.size) + ')'; break;
+        case 'saving': text = 'Finishing...'; break;
+        case 'saved': text = inc.result === 'file' ? 'Saved as ' + inc.savedName : 'Saved to Downloads'; break;
+        case 'failed':
+          text = 'Stopped: ' + (inc.error || 'failed');
+          if (!inc.everConnected && inc.error !== 'Cancelled') {
+            text += '. The devices could not connect directly. Try both on the same Wi-Fi, or a different network.';
+          }
+          break;
+        default: text = inc.error || 'No longer available';
+      }
+      card.set(text, s);
+      card.setLines(line ? [['', line]] : []);
+      card.progress(RECV_ACTIVE.has(s) || s === 'saving' ? (inc.size ? inc.bytes / inc.size : 1) : null);
+      card.actions(s + (inc.blob ? '+' : ''), (box) => {
+        if (s === 'offered') {
+          if (P.supported()) {
+            box.append(button(P.hasPicker() ? 'Save\u2026' : 'Download', 'primary', (e) => pick(e.currentTarget),
+              P.hasPicker() ? 'Choose where to save it' : 'Save to Downloads'));
+          }
+          box.append(button('Decline', '', () => inc.decline()));
+        } else if (RECV_ACTIVE.has(s)) {
+          box.append(button('Cancel', 'danger', () => inc.cancel()));
+        } else if (s === 'saved') {
+          if (inc.blob) box.append(button('Download again', '', () => saveBlob(inc.blob, inc.savedName || inc.name)));
+          box.append(button('Dismiss', '', () => inc.dismiss()));
+        } else if (s === 'failed') {
+          box.append(button('Try again', 'primary', (e) => { if (!inc.retry()) pick(e.currentTarget); }));
+          box.append(button('Dismiss', '', () => inc.dismiss()));
+        } else if (s !== 'saving') {
+          box.append(button('Dismiss', '', () => inc.dismiss()));
+        }
+      });
+      if (s === 'saved' && inc.blob && !downloaded) {
+        downloaded = true;
+        saveBlob(inc.blob, inc.savedName || inc.name);
+      }
+    };
+    inc.on('update', () => { if (state.hub === hub) render(); });
+    render();
+    showNotification('PastePort: ' + inc.sender + ' is sending you a file',
+      inc.name + ' (' + formatBytes(inc.size) + '). Open PastePort to save it.', 'pasteport-direct');
   }
 
   // ---------------------------------------------------------------------------
@@ -938,7 +1235,12 @@
       renderLobby();
     });
 
-    $('#leave-btn').addEventListener('click', () => { leaveRoom(false); show('lobby'); renderLobby(); });
+    $('#leave-btn').addEventListener('click', () => {
+      if (!busyConfirm('Leave the room and stop it?')) return;
+      leaveRoom(false);
+      show('lobby');
+      renderLobby();
+    });
     const copyCode = () => state.room && copyPlain(C.formatCode(state.room.code), 'Room code');
     const copyLink = () => state.room && copyPlain(inviteLink(state.room.code), 'Invite link');
     $('#code-btn').addEventListener('click', copyCode);
@@ -1023,7 +1325,22 @@
 
     // Focus: copy pending items / auto-send clipboard
     window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') onFocus(); });
+    document.addEventListener('visibilitychange', () => {
+      syncWakeLock();
+      if (document.visibilityState === 'visible') onFocus();
+    });
+
+    // Direct transfers stop when this page closes.
+    window.addEventListener('beforeunload', (e) => {
+      if (state.hub && state.hub.busy) { e.preventDefault(); e.returnValue = ''; }
+    });
+    window.addEventListener('pagehide', () => { if (state.hub) state.hub.close(); });
+    window.addEventListener('pageshow', (e) => {
+      if (!e.persisted || !state.room || (state.hub && !state.hub.closed)) return;
+      for (const n of $('#uploads').querySelectorAll('.p2p')) n.remove();
+      updateEmpty();
+      startHub(state.room);
+    });
 
     // Settings dialog
     $('#device-name').addEventListener('change', (e) => {
@@ -1078,7 +1395,11 @@
     const m = location.hash.match(/join=([0-9A-Za-z-]+)/);
     if (!m) return false;
     history.replaceState(null, '', location.pathname + location.search);
-    if (C.isValidCode(m[1])) { enterRoom(m[1]); return true; }
+    if (C.isValidCode(m[1])) {
+      if (!busyConfirm('Open the other room and stop it?')) return false;
+      enterRoom(m[1]);
+      return true;
+    }
     toast('That invite link has an invalid room code', 'error');
     return false;
   }
@@ -1091,6 +1412,7 @@
   function start() {
     wire();
     registerServiceWorker();
+    if (P) P.cleanupStorage();
     if (checkHash()) return;
     const last = store.get('lastRoom', null);
     if (last && C.isValidCode(last) && configured()) {

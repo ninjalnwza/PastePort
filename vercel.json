@@ -3,7 +3,8 @@
   "framework": null,
   "outputDirectory": "web",
   "functions": {
-    "api/keepalive.js": { "includeFiles": "web/config.js", "maxDuration": 30 }
+    "api/keepalive.js": { "includeFiles": "web/config.js", "maxDuration": 30 },
+    "api/turn.js": { "maxDuration": 10 }
   },
   "crons": [
     { "path": "/api/keepalive", "schedule": "17 4 * * *" }

@@ -361,6 +361,11 @@
       return this.rt && this.rt.state === 'joined' ? 'live' : 'polling';
     }
 
+    get realtimeJoined() { return !!(this.rt && this.rt.state === 'joined'); }
+
+    /** Send a direct-transfer signalling message to the other tabs in the room. */
+    signal(payload) { return !!(this.rt && this.rt.broadcast('p2p', payload)); }
+
     async open() {
       this.keys = await C.deriveRoom(this.code);
       this.roomId = this.keys.roomId;
@@ -373,12 +378,14 @@
       this.rt = new RealtimeChannel(this.opts.url, this.opts.key, 'clipshare-' + this.roomId, this.deviceId);
       this.rt.on('state', (s) => {
         this.emit('connection', this.connection);
+        this.emit('realtime', s);
         if (s === 'joined') this.sync().catch(() => {});
         this._schedulePoll();
       });
-      this.rt.on('broadcast', (event) => {
+      this.rt.on('broadcast', (event, payload) => {
         if (event === 'changed') this.sync().catch(() => {});
         if (event === 'hello') this.sync().catch(() => {});
+        if (event === 'p2p') this.emit('signal', payload);
       });
       this.rt.on('presence', (p) => { this._updatePeers(p).catch(() => {}); });
       this.rt.on('joinError', (reason) => { this.emit('notice', 'Realtime unavailable (' + reason + '), using polling'); });
@@ -689,5 +696,5 @@
     }
   }
 
-  root.ClipBackend = { Rpc, RpcError, RealtimeChannel, Room, randomHex, CHUNK_SIZE, MAX_FILE };
+  root.ClipBackend = { Emitter, Rpc, RpcError, RealtimeChannel, Room, randomHex, CHUNK_SIZE, MAX_FILE };
 })(typeof window !== 'undefined' ? window : globalThis);

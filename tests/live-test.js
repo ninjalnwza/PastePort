@@ -4,9 +4,11 @@
  *   node live-test.js https://<your-site>.vercel.app
  *
  * Takes the Supabase URL and key from the site's own config.js, checks that
- * supabase/setup.sql is installed and that Realtime works, then two browser
- * "computers" (system Chrome, fake in-page clipboard) exchange text and a file
- * in a new random room, and an emulated phone joins it through its QR code.
+ * supabase/setup.sql is installed and that Realtime works, and that api/turn
+ * hands out ICE servers. Then two browser "computers" (system Chrome, fake
+ * in-page clipboard and save dialog) exchange text and a file in a new random
+ * room, an emulated phone joins it through its QR code, and a file goes
+ * directly from one browser to the other.
  * That room is cleared at the end; nothing else is
  * touched. HEADED=1 to watch, PW_CHANNEL=msedge to use Edge. Behind a
  * TLS-inspecting proxy, set NODE_OPTIONS=--use-system-ca first.
@@ -20,7 +22,7 @@ const os = require('os');
 const path = require('path');
 const WebSocket = require('ws');
 const { chromium, devices } = require('playwright-core');
-const { fakeClipboard, presetName } = require('./page-helpers');
+const { fakeClipboard, presetName, directTransferHooks } = require('./page-helpers');
 const { decodeQr } = require('./qr-decode');
 
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -85,6 +87,8 @@ async function main() {
   const browser = await chromium.launch({
     channel: process.env.PW_CHANNEL || 'chrome',
     headless: !process.env.HEADED,
+    // Direct transfer: let the two browsers on this machine connect over plain host addresses.
+    args: ['--disable-features=WebRtcHideLocalIpsWithMdns', '--allow-loopback-in-peer-connection'],
   });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clipshare-live-'));
   const pageErrors = [];
@@ -98,6 +102,7 @@ async function main() {
     const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1000, height: 760 }, ...extra });
     await ctx.addInitScript(fakeClipboard);
     await ctx.addInitScript(presetName, name);
+    await ctx.addInitScript(directTransferHooks);
     const page = await ctx.newPage();
     page.on('pageerror', (e) => pageErrors.push(name + ': ' + e.message));
     page.on('console', (m) => { if (m.type() === 'error') pageErrors.push(name + ' console: ' + m.text()); });
@@ -153,6 +158,23 @@ async function main() {
       assert.ok(cfg && cfg.supabaseUrl && cfg.supabaseKey, 'config.js has no Supabase URL / key');
       assert.strictEqual(await A.page.isHidden('#config-warning'), true);
       console.log('        backend ' + cfg.supabaseUrl);
+    });
+
+    await step('api/turn hands out ICE servers for direct transfers, only to the site itself', async () => {
+      const get = (fetchSite) => fetch(site + '/api/turn', {
+        headers: { 'Sec-Fetch-Site': fetchSite }, signal: AbortSignal.timeout(20000),
+      });
+      const res = await get('same-origin');
+      assert.strictEqual(res.status, 200, 'HTTP ' + res.status);
+      assert.match(res.headers.get('cache-control') || '', /no-store/);
+      const body = await res.json();
+      assert.ok(Array.isArray(body.iceServers) && body.iceServers.length, 'no iceServers: ' + JSON.stringify(body));
+      for (const s of body.iceServers) {
+        assert.ok(s && (typeof s.urls === 'string' || Array.isArray(s.urls)), 'bad ICE server ' + JSON.stringify(s));
+      }
+      assert.strictEqual(typeof body.turn, 'boolean');
+      console.log('        ' + (body.turn ? 'STUN + TURN relay' : 'STUN only, no TURN key set') + (body.error ? ' (' + body.error + ')' : ''));
+      assert.strictEqual((await get('cross-site')).status, 403, 'other sites get the ICE servers too');
     });
 
     await step('database functions are installed (supabase/setup.sql)', async () => {
@@ -267,6 +289,44 @@ async function main() {
       await itemWith(A.page, 'live-test.bin').locator('button', { hasText: 'Delete' }).click();
       await itemWith(A.page, 'live-test.bin').waitFor({ state: 'detached', timeout: 15000 });
       await itemWith(B.page, 'live-test.bin').waitFor({ state: 'detached', timeout: 15000 });
+    });
+
+    await step('direct transfer: a file goes browser to browser, never through the server', async () => {
+      const name = 'live-direct.bin';
+      const data = crypto.randomBytes(3 * 1024 * 1024);
+      const file = path.join(tmp, name);
+      fs.writeFileSync(file, data);
+      const direct = (page) => page.locator('#uploads .item.p2p', { hasText: name });
+      const statusOf = (card, text) => card.locator('.p2p-status', { hasText: text });
+      const stored = [];
+      const watch = (req) => { if (/\/rpc\/clip_file_/.test(req.url())) stored.push(req.url()); };
+      A.page.on('request', watch);
+      try {
+        // Normally only files over the server limit go directly.
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; });
+        const t0 = Date.now();
+        await A.page.setInputFiles('#file-input', file);
+        const out = direct(A.page);
+        const inc = direct(B.page);
+        await statusOf(inc, 'not stored on the server').waitFor({ timeout: 15000 });
+        await inc.locator('button', { hasText: 'Save' }).click();
+        await statusOf(inc, 'Saved as ' + name).waitFor({ timeout: 120000 });
+        const saved = await B.page.evaluate((n) => window.__picker.files[n] || null, name);
+        assert.ok(saved, 'nothing was saved');
+        assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', data.length, sha256(data)]);
+        await statusOf(out, 'Received by LiveTest-B').waitFor({ timeout: 15000 });
+        console.log('        transferred in ' + (Date.now() - t0) + ' ms');
+        assert.deepStrictEqual(stored, [], 'the file went through the server');
+        assert.strictEqual(await itemWith(A.page, name).count(), 0);
+        assert.strictEqual(await itemWith(B.page, name).count(), 0);
+        for (const card of [out, inc]) {
+          await card.locator('button', { hasText: 'Dismiss' }).click();
+          await card.waitFor({ state: 'detached', timeout: 5000 });
+        }
+      } finally {
+        A.page.off('request', watch);
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; }).catch(() => {});
+      }
     });
 
     await step('clear room empties both feeds', async () => {

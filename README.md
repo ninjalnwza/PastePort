@@ -16,6 +16,8 @@ https://clipshare-two.vercel.app, redirects there.
 
 Both computers only make outgoing HTTPS/WebSocket connections, so it works across
 different networks, VPNs and firewalls. No LAN, port forwarding or admin rights needed.
+Files over 250 MB are the exception: they go [directly from one browser to the
+other](#big-files-direct-transfer) and are never stored on the server.
 
 ## Using it
 
@@ -29,10 +31,12 @@ different networks, VPNs and firewalls. No LAN, port forwarding or admin rights 
    - press **Ctrl+V** anywhere on the page: text, formatted text, screenshots, and files
      copied in File Explorer (Chrome/Edge)
    - type in the box and press **Enter** (Shift+Enter for a new line)
-   - drop files on the page or click the paperclip (up to 250 MB per file; zip folders first)
+   - drop files on the page or click the paperclip. Files up to 250 MB go through the
+     server; bigger ones go [directly](#big-files-direct-transfer). Zip folders first.
    - click **Send clipboard**
 4. On the other computer text and images are put on the clipboard automatically, so
-   just press Ctrl+V in any program. Files are downloaded automatically. Everything also
+   just press Ctrl+V in any program. Files are downloaded automatically (direct transfers
+   wait until you accept them). Everything also
    stays in the room's feed with Copy / Download / Delete buttons.
 
 **Browser limitation:** a web page may only write to the clipboard while its window is
@@ -59,6 +63,39 @@ Tips:
   - **Live**: changes arrive instantly.
   - **Connected (polling)**: WebSockets are blocked on this network, so the app checks
     every few seconds instead. Everything still works, just with a short delay.
+
+## Big files: direct transfer
+
+Files over 250 MB are not uploaded. They go straight from one browser to the other
+(WebRTC), so there is no size limit and nothing is stored on the server.
+
+1. Send the file as usual. Its card says **Waiting for *device* to accept**.
+2. On the other device click **Save…** and choose where to put it, or **Decline**. (Browsers
+   without a save dialog show **Download** instead.) The file is written to disk as it
+   arrives, so even very big files don't fill up memory.
+3. Keep PastePort open on both devices until the sender's card says **Received by …**.
+   The cards show the speed and the time left. Leaving the room or closing the page asks
+   first.
+
+Good to know:
+
+- If the connection drops (Wi-Fi change, VPN reconnect), it reconnects by itself and
+  carries on where it stopped. If it gives up, **Try again** on the receiving side resumes
+  the file instead of starting over.
+- Receive with **Chrome or Edge on a computer**: they save straight into the folder you
+  pick. Other browsers (Firefox, Safari, phones) keep the file in the browser's own storage
+  first and then download it, so they need free disk space for it twice; where that isn't
+  possible, the limit is 1 GB.
+- The speed depends on the network between the two devices. Security software that
+  inspects network traffic, common on company laptops, can slow it down a lot.
+- The handshake goes through the room's encrypted channel, so only devices with the room
+  code can connect, and WebRTC encrypts the file data on the way (DTLS).
+- It needs the devices to reach each other: the same Wi-Fi or LAN, or most home
+  connections. Some company and mobile networks block that, and the card says
+  **Could not connect**. Then set up a [TURN relay](#optional-turn-relay-for-direct-transfers),
+  or split the file into parts under 250 MB (for example with 7-Zip) and send those.
+- To send smaller files directly too, add `p2pMinSize: 50 * 1024 * 1024` (bytes) to
+  `web/config.js`.
 
 ## One-time setup
 
@@ -122,6 +159,28 @@ the keep-alive, though.
 
 If you use a custom Supabase domain, add it to `connect-src` in `vercel.json`.
 
+### Optional: TURN relay for direct transfers
+
+[`api/turn.js`](api/turn.js) tells the browsers which servers help them find each other.
+By default that is public STUN servers, which is enough when the devices can reach each
+other. To also get through networks that block direct connections, add a relay
+(Cloudflare Realtime TURN):
+
+1. In the Cloudflare dashboard go to **Realtime > TURN Server** and create a TURN key.
+   Save the key ID and the secret (it is shown only once).
+2. Add them to the Vercel project as environment variables, then redeploy:
+
+   ```powershell
+   npx vercel env add CF_TURN_KEY_ID production         # the key ID
+   npx vercel env add CF_TURN_KEY_API_TOKEN production  # the secret
+   npx vercel deploy --prod
+   ```
+
+The browsers use the relay only when they can't connect directly. Relayed data stays
+encrypted, so Cloudflare only sees ciphertext. Cloudflare charges $0.05 per GB after the
+first 1,000 GB a month. The endpoint has no login, so anyone who finds it can get relay
+credentials; keep an eye on the usage in the Cloudflare dashboard.
+
 ## Security and privacy
 
 - **End-to-end encrypted.** The room code never leaves your computers. Each browser derives
@@ -131,6 +190,9 @@ If you use a custom Supabase domain, add it to `connect-src` in `vercel.json`.
   - Every item and file chunk is encrypted (AES-256-CBC + HMAC-SHA256, encrypt-then-MAC)
     before upload.
   - Supabase only ever sees the room id (a hash) and ciphertext.
+- **Big files go directly.** Files over 250 MB never reach the server. The browsers
+  connect to each other (WebRTC, encrypted with DTLS) after a handshake through the room's
+  encrypted channel, so only devices with the room code can take part.
 - **The code is the password.** Anyone with the code or invite link can read and post in
   the room. Codes are 10 random characters (about 50 bits). To rotate, leave the room
   and create a new one.
@@ -149,7 +211,7 @@ Defaults, set in `clipshare.limits()` in `setup.sql` (edit and re-run to change)
 |---|---|
 | Retention | 72 hours |
 | Text item | 2 MB (encrypted size) |
-| File | 250 MB |
+| File | 250 MB (bigger files go [directly](#big-files-direct-transfer), with no limit) |
 | Storage per room | 300 MB |
 | Storage for all rooms | 300 MB |
 | Disk space for files, including deleted data not yet reclaimed | 350 MB (the free database is 500 MB) |
@@ -182,6 +244,8 @@ prevents that. If the project is paused anyway (the app suddenly can't connect),
 | Always "Connected (polling)" | WebSockets are blocked by a proxy/firewall, or public Realtime channels are disabled. It still works, with a few seconds of delay. |
 | Received text isn't on the clipboard | Switch to the PastePort window. Browsers only allow clipboard writes in a focused window. |
 | "Send clipboard" / auto-send does nothing | Allow the browser's clipboard permission for the site (lock icon in the address bar). |
+| A big file says **Could not connect** | The networks block direct connections between the devices. Put both on the same Wi-Fi, set up a [TURN relay](#optional-turn-relay-for-direct-transfers), or split the file into parts under 250 MB. |
+| A big file is slow | Direct transfers go as fast as the network between the devices allows. Security software that inspects traffic can slow them down a lot. |
 
 ## Project layout
 
@@ -191,9 +255,11 @@ web/                 the app: static HTML/CSS/JS, installable (PWA)
   js/crypto.js       room-code key derivation and encryption
   js/backend.js      Supabase RPC + Realtime client, sync, chunked file transfer
   js/app.js          UI, clipboard, paste/drop, settings
+  js/p2p.js          direct browser-to-browser transfers for big files (WebRTC)
   js/qr.js           QR code generator for the invite link
 supabase/setup.sql   database schema, functions, limits, permissions
 api/keepalive.js     daily Vercel Cron job that keeps the Supabase project awake
+api/turn.js          STUN/TURN servers for direct transfers
 vercel.json          publishing, security headers, the keep-alive schedule
 tests/               automated tests and a local mock backend
 ```
@@ -214,7 +280,7 @@ npm test            # all of the below
 npm run test:crypto # crypto test vectors
 npm run test:qr     # QR encoder vs. the qrcode package, every symbol decoded with jsQR
 npm run test:sql    # setup.sql on real PostgreSQL (PGlite, in-process)
-npm run e2e         # two browser "computers" and a phone against the in-memory mock backend
+npm run e2e         # two browser "computers" and a phone against the in-memory mock backend, including direct transfers
 npm run e2e:pg      # the same, against the real setup.sql running in PGlite
 ```
 
@@ -228,8 +294,9 @@ npm run live -- https://pasteport.vercel.app
 ```
 
 It reads the Supabase URL and key from the site's `config.js`, checks that `setup.sql` is
-installed and that Realtime works, then two browser "computers" exchange text and a 2.5 MB
-file in a new random room and an emulated phone joins it by its QR code. The room is
+installed, that Realtime works and that `api/turn` answers. Then two browser "computers"
+exchange text and a 2.5 MB file in a new random room, an emulated phone joins it by its
+QR code, and a 3 MB file goes directly from one browser to the other. The room is
 cleared at the end. Behind a TLS-inspecting proxy, set
 `$env:NODE_OPTIONS = '--use-system-ca'` first.
 
