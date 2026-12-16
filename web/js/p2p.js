@@ -42,6 +42,14 @@
   const LINGER_MS = 30000;
   const MEMORY_LIMIT = 1024 * 1024 * 1024; // in-memory fallback cap
   const STORE_DIR = 'pasteport-transfers';
+  const STORE_MARGIN = 16 * 1024 * 1024;   // spare browser storage wanted on top of the file
+  const WORKER_URL = (() => {
+    try {
+      const s = root.document && root.document.currentScript;
+      if (s && s.src) return new URL('opfs-worker.js', s.src).href;
+    } catch (_) {}
+    return 'js/opfs-worker.js';
+  })();
   const ICE_TTL = 10 * 60 * 1000;
   const DEFAULT_ICE = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
   const RETRY_DELAYS = [1000, 3000, 6000, 10000, 15000];
@@ -1197,7 +1205,9 @@
   // ---------------------------------------------------------------------------
   // Sinks: where a received file is written.
   //   picker: a file the user chose (Chrome/Edge on a computer). Streams to disk.
-  //   opfs:   the browser's private storage, then downloaded. Streams to disk.
+  //   opfs:   the browser's private storage, then downloaded. Streams to disk, from
+  //           the page or, where only workers can write files (Safari before 26), from
+  //           opfs-worker.js.
   //   memory: last resort for small enough files.
   // Interface: {kind, fileName?, failed, written, write(at, bytes), close() -> Blob|null, abort(), discard()}
   // ---------------------------------------------------------------------------
@@ -1230,63 +1240,154 @@
     });
   }
 
-  async function opfsSink(name, size) {
-    const storage = root.navigator && root.navigator.storage;
-    if (!storage || typeof storage.getDirectory !== 'function') return null;
-    if (typeof root.FileSystemFileHandle !== 'function'
-      || typeof root.FileSystemFileHandle.prototype.createWritable !== 'function') return null;
+  /** Bytes the browser still lets this site store, or null if it doesn't say. */
+  async function storageFree(storage) {
+    if (typeof storage.estimate !== 'function') return null;
     try {
-      if (typeof storage.estimate === 'function') {
-        const est = await storage.estimate();
-        if (est && typeof est.quota === 'number' && est.quota - (est.usage || 0) < size + 16 * 1024 * 1024) return null;
-      }
-      const top = await storage.getDirectory();
-      const dir = await top.getDirectoryHandle(STORE_DIR, { create: true });
-      const fname = Date.now() + '-' + randomHex(2) + '-' + name;
-      const release = await holdLock(STORE_DIR + ':' + fname);
-      let fh;
-      let w;
-      try {
-        fh = await dir.getFileHandle(fname, { create: true });
-        w = await fh.createWritable();
-      } catch (e) {
-        await dir.removeEntry(fname).catch(() => {});
-        release();
-        throw e;
-      }
-      let written = 0;
-      let closed = false;
-      let removed = false;
-      const remove = () => {
-        if (removed) return;
-        removed = true;
-        Promise.resolve(closed ? null : w.abort())
-          .catch(() => {})
-          .then(() => dir.removeEntry(fname))
-          .catch(() => {})
-          .then(release);
-      };
-      return {
-        kind: 'opfs',
-        failed: false,
-        get written() { return written; },
-        async write(at, data) {
-          await w.write({ type: 'write', position: at, data });
-          written = Math.max(written, at + data.byteLength);
-        },
-        async close() {
-          await w.close();
-          closed = true;
-          return fh.getFile();
-        },
-        abort: remove,
-        // Keep the file a while so the download can finish reading it.
-        discard() { setTimeout(remove, 10 * 60 * 1000); },
-      };
-    } catch (e) {
-      console.warn('PastePort: browser storage unavailable', e);
+      const est = await storage.estimate();
+      if (!est || typeof est.quota !== 'number') return null;
+      return Math.max(0, est.quota - (est.usage || 0));
+    } catch (_) {
       return null;
     }
+  }
+
+  /** A short name in browser storage: Safari keeps the real name on disk, where long names fail. */
+  function storeName(name) {
+    const ext = /\.([A-Za-z0-9]{1,10})$/.exec(name);
+    return Date.now() + '-' + randomHex(4) + (ext ? '.' + ext[1].toLowerCase() : '');
+  }
+
+  /** A file in browser storage, written from the page. Null where only workers can write files. */
+  async function opfsSink(dir, name) {
+    if (typeof root.FileSystemFileHandle !== 'function'
+      || typeof root.FileSystemFileHandle.prototype.createWritable !== 'function') return null;
+    const fname = storeName(name);
+    const release = await holdLock(STORE_DIR + ':' + fname);
+    let fh;
+    let w;
+    try {
+      fh = await dir.getFileHandle(fname, { create: true });
+      w = await fh.createWritable();
+    } catch (e) {
+      await dir.removeEntry(fname).catch(() => {});
+      release();
+      throw e;
+    }
+    let written = 0;
+    let closed = false;
+    let removed = false;
+    const remove = () => {
+      if (removed) return;
+      removed = true;
+      Promise.resolve(closed ? null : w.abort())
+        .catch(() => {})
+        .then(() => dir.removeEntry(fname))
+        .catch(() => {})
+        .then(release);
+    };
+    return {
+      kind: 'opfs',
+      failed: false,
+      get written() { return written; },
+      async write(at, data) {
+        await w.write({ type: 'write', position: at, data });
+        written = Math.max(written, at + data.byteLength);
+      },
+      async close() {
+        await w.close();
+        closed = true;
+        return fh.getFile();
+      },
+      abort: remove,
+      // Keep the file a while so the download can finish reading it.
+      discard() { setTimeout(remove, 10 * 60 * 1000); },
+    };
+  }
+
+  /** A file in browser storage, written by opfs-worker.js (Safari before 26, iPhone and iPad). */
+  async function workerSink(dir, name) {
+    if (typeof root.Worker !== 'function') return null;
+    const fname = storeName(name);
+    const release = await holdLock(STORE_DIR + ':' + fname);
+    let worker;
+    try {
+      worker = new root.Worker(WORKER_URL);
+    } catch (e) {
+      release();
+      throw e;
+    }
+    const waits = new Map();
+    let seq = 0;
+    let broken = null;
+    const breakAll = (e) => {
+      broken = broken || e;
+      for (const p of waits.values()) p.reject(broken);
+      waits.clear();
+    };
+    worker.onmessage = (ev) => {
+      const m = ev.data || {};
+      const p = waits.get(m.id);
+      if (!p) return;
+      waits.delete(m.id);
+      if (m.ok) { p.resolve(); return; }
+      const e = new Error(m.message || 'Storage error');
+      e.name = m.name || 'Error';
+      p.reject(e);
+    };
+    worker.onerror = (ev) => {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      breakAll(new Error('the storage worker failed' + (ev && ev.message ? ': ' + ev.message : '')));
+    };
+    const call = (t, extra, transfer) => new Promise((resolve, reject) => {
+      if (broken) { reject(broken); return; }
+      const id = ++seq;
+      waits.set(id, { resolve, reject });
+      worker.postMessage(Object.assign({ id, t }, extra), transfer || []);
+    });
+    const timer = setTimeout(() => breakAll(new Error('the storage worker did not start')), SIGNAL_WAIT);
+    try {
+      await call('open', { dir: STORE_DIR, name: fname });
+    } catch (e) {
+      worker.terminate();
+      await dir.removeEntry(fname).catch(() => {});
+      release();
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+    let written = 0;
+    let closed = false;
+    let removed = false;
+    const remove = () => {
+      if (removed) return;
+      removed = true;
+      Promise.resolve(closed ? null : call('close'))
+        .catch(() => {})
+        .then(() => { worker.terminate(); return dir.removeEntry(fname); })
+        .catch(() => {})
+        .then(release);
+    };
+    return {
+      kind: 'opfs',
+      failed: false,
+      get written() { return written; },
+      async write(at, data) {
+        const len = data.byteLength;
+        // Hand the bytes over instead of copying them; nothing else uses them after this.
+        const buf = data.byteOffset === 0 && len === data.buffer.byteLength ? data.buffer : data.slice().buffer;
+        await call('write', { at, data: buf }, [buf]);
+        written = Math.max(written, at + len);
+      },
+      async close() {
+        await call('close');
+        closed = true;
+        worker.terminate();
+        return (await dir.getFileHandle(fname)).getFile();
+      },
+      abort: remove,
+      discard() { setTimeout(remove, 10 * 60 * 1000); },
+    };
   }
 
   function memorySink(mime) {
@@ -1343,11 +1444,44 @@
           console.warn('PastePort: save dialog failed, using browser storage', e);
         }
       }
-      const opfs = await opfsSink(name, size);
-      if (opfs) return opfs;
+      const storage = root.navigator && root.navigator.storage;
+      let free = null;
+      let why = null;
+      if (storage && typeof storage.getDirectory === 'function') {
+        free = await storageFree(storage);
+        if (free !== null && free < size + STORE_MARGIN) {
+          why = 'no space';
+        } else {
+          try {
+            const dir = await (await storage.getDirectory()).getDirectoryHandle(STORE_DIR, { create: true });
+            for (const make of [opfsSink, workerSink]) {
+              try {
+                const sink = await make(dir, name);
+                if (sink) return sink;
+              } catch (e) {
+                why = e;
+                console.warn('PastePort: could not write to browser storage', e);
+              }
+            }
+          } catch (e) {
+            why = e;
+            console.warn('PastePort: browser storage unavailable', e);
+          }
+        }
+      }
       if (size <= MEMORY_LIMIT) return memorySink(mime);
-      throw new Error('This browser cannot save a file this big. Use Chrome or Edge on a computer.');
+      if (why === 'no space') {
+        throw new Error('not enough free space. This file needs ' + sizeText(size + STORE_MARGIN)
+          + ' and this browser can only use ' + sizeText(free) + ' more. Free up some space and try again.');
+      }
+      throw new Error('this browser cannot save a file this big' + (why ? ' (' + errText(why) + ')' : '')
+        + '. Open this page in Safari, Chrome or Edge (not a private window or an app\'s built-in browser)'
+        + ' and keep it up to date (on iPhone or iPad: update iOS).');
     })();
+  }
+
+  function sizeText(n) {
+    return n >= 1024 * 1024 * 1024 ? (n / (1024 * 1024 * 1024)).toFixed(1) + ' GB' : Math.round(n / (1024 * 1024)) + ' MB';
   }
 
   /** Delete stored files left behind by closed tabs. */

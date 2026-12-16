@@ -373,6 +373,19 @@ async function main() {
         await card.waitFor({ state: 'detached', timeout: 5000 });
       }
     }
+    // Files kept in browser storage (OPFS) that were not there before.
+    const storedFiles = (page) => page.evaluate(async () => {
+      let dir;
+      try {
+        dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('pasteport-transfers');
+      } catch (_) {
+        return [];
+      }
+      const out = [];
+      for await (const [name, h] of dir.entries()) out.push({ name, size: h.kind === 'file' ? (await h.getFile()).size : -1 });
+      return out;
+    });
+    const newFiles = (before, after) => after.filter((f) => !before.some((b) => b.name === f.name));
 
     await step('direct transfer: a big file goes browser to browser, is saved where the user picks, never stored', async () => {
       await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; });
@@ -472,6 +485,7 @@ async function main() {
 
     await step('direct transfer without a save dialog: kept in browser storage, then downloaded', async () => {
       await B.page.evaluate(() => { delete window.showSaveFilePicker; });
+      const before = await storedFiles(B.page);
       const hash = await sendDirectFile('no-dialog.bin', 3 * 1024 * 1024);
       const inc = direct(B.page, 'no-dialog.bin');
       const dlPromise = B.page.waitForEvent('download', { timeout: 90000 });
@@ -483,17 +497,84 @@ async function main() {
       assert.strictEqual(sha256(fs.readFileSync(file)), hash);
       await statusOf(inc, 'Saved to Downloads').waitFor({ timeout: 5000 });
       assert.strictEqual(await inc.locator('button', { hasText: 'Download again' }).count(), 1);
-      const stored = await B.page.evaluate(async () => {
-        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('pasteport-transfers');
-        const names = [];
-        for await (const [n] of dir.entries()) names.push(n);
-        return names;
-      });
-      assert.ok(stored.some((n) => n.endsWith('-no-dialog.bin')), 'not in browser storage: ' + stored);
+      const added = newFiles(before, await storedFiles(B.page));
+      assert.deepStrictEqual(added.map((f) => [/^\d+-[0-9a-f]{8}\.bin$/.test(f.name), f.size]), [[true, 3 * 1024 * 1024]],
+        'not in browser storage under a short name: ' + JSON.stringify(added));
       await statusOf(direct(A.page, 'no-dialog.bin'), 'Received by PC-B').waitFor({ timeout: 10000 });
       await dismissBoth('no-dialog.bin');
       await B.page.evaluate(() => { window.showSaveFilePicker = window.__picker.fn; });
-      await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; });
+    });
+
+    await step('direct transfer on iPhone (iOS before 26): a worker writes the file, a tap downloads it', async () => {
+      await B.page.evaluate(() => {
+        delete window.showSaveFilePicker;
+        window.__createWritable = FileSystemFileHandle.prototype.createWritable;
+        delete FileSystemFileHandle.prototype.createWritable;
+        Object.defineProperty(navigator, 'userAgent', {
+          configurable: true,
+          get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1',
+        });
+      });
+      const before = await storedFiles(B.page);
+      let downloads = 0;
+      const countDownload = () => { downloads++; };
+      B.page.on('download', countDownload);
+      try {
+        const workerStarted = B.page.waitForEvent('worker', { predicate: (w) => w.url().endsWith('/js/opfs-worker.js'), timeout: 30000 });
+        const hash = await sendDirectFile('iphone-video.mov', 3 * 1024 * 1024);
+        const inc = direct(B.page, 'iphone-video.mov');
+        await inc.locator('button', { hasText: 'Download' }).click();
+        await workerStarted;
+        await statusOf(inc, 'Tap Download to save it in the Files app').waitFor({ timeout: 90000 });
+        await B.page.waitForTimeout(500);
+        assert.strictEqual(downloads, 0, 'downloaded without a tap');
+        const dlPromise = B.page.waitForEvent('download', { timeout: 30000 });
+        await inc.locator('button', { hasText: 'Download' }).click();
+        const dl = await dlPromise;
+        assert.strictEqual(dl.suggestedFilename(), 'iphone-video.mov');
+        const file = path.join(tmp, 'iphone-downloaded.mov');
+        await dl.saveAs(file);
+        assert.strictEqual(sha256(fs.readFileSync(file)), hash);
+        const added = newFiles(before, await storedFiles(B.page));
+        assert.deepStrictEqual(added.map((f) => [/^\d+-[0-9a-f]{8}\.mov$/.test(f.name), f.size]), [[true, 3 * 1024 * 1024]],
+          'not in browser storage: ' + JSON.stringify(added));
+        await statusOf(direct(A.page, 'iphone-video.mov'), 'Received by PC-B').waitFor({ timeout: 10000 });
+        await dismissBoth('iphone-video.mov');
+      } finally {
+        B.page.off('download', countDownload);
+        await B.page.evaluate(() => {
+          FileSystemFileHandle.prototype.createWritable = window.__createWritable;
+          delete navigator.userAgent;
+          window.showSaveFilePicker = window.__picker.fn;
+        });
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; });
+      }
+    });
+
+    await step('direct transfer: a file too big for this browser says why', async () => {
+      const errors = await B.page.evaluate(async () => {
+        const tryOpen = () => window.ClipP2P.openSink('huge.mov', 3 * 1024 ** 3, '').then(() => 'opened', (e) => e.message);
+        const quota = (q, u) => { navigator.storage.estimate = async () => ({ quota: q, usage: u }); };
+        const picker = window.showSaveFilePicker;
+        const createWritable = FileSystemFileHandle.prototype.createWritable;
+        const worker = window.Worker;
+        delete window.showSaveFilePicker;
+        try {
+          quota(2 * 1024 ** 3, 512 * 1024 ** 2);
+          const noSpace = await tryOpen();
+          quota(100 * 1024 ** 3, 0);
+          delete FileSystemFileHandle.prototype.createWritable;
+          delete window.Worker;
+          return [noSpace, await tryOpen()];
+        } finally {
+          delete navigator.storage.estimate;
+          FileSystemFileHandle.prototype.createWritable = createWritable;
+          window.Worker = worker;
+          window.showSaveFilePicker = picker;
+        }
+      });
+      assert.match(errors[0], /^not enough free space\. This file needs 3\.0 GB and this browser can only use 1\.5 GB more/);
+      assert.match(errors[1], /^this browser cannot save a file this big\. .*update iOS/);
     });
 
     await step('clear room empties both feeds', async () => {

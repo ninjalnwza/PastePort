@@ -81,6 +81,12 @@
     return os + ' ' + br;
   }
 
+  // iPhone or iPad (iPadOS says it is a Mac, but Macs have no touch screen).
+  function isIOS() {
+    const ua = navigator.userAgent;
+    return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  }
+
   function describe(item) {
     if (item.kind === 'text') return 'text';
     if (item.t === 'image') return 'an image';
@@ -619,7 +625,7 @@
     }
   }
 
-  function saveBlob(blob, name) {
+  function saveBlob(blob, name, keepMs) {
     const url = URL.createObjectURL(blob);
     const a = el('a');
     a.href = url;
@@ -627,7 +633,7 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    setTimeout(() => URL.revokeObjectURL(url), keepMs || 60000);
   }
 
   async function downloadItem(item, auto) {
@@ -1070,6 +1076,8 @@
     card.meta.append(el('span', 'from', inc.sender), el('span', 'tag', 'direct'));
     let opening = false;
     let downloaded = false;
+    // Big files: the browser may wait for the user before it starts reading the file.
+    const download = () => saveBlob(inc.blob, inc.savedName || inc.name, 10 * 60 * 1000);
 
     // Must run inside the click: the save dialog needs it.
     const pick = (btn) => {
@@ -1108,7 +1116,10 @@
           break;
         case 'reconnecting': text = 'Connection lost. Reconnecting... (' + percent(inc.bytes, inc.size) + ')'; break;
         case 'saving': text = 'Finishing...'; break;
-        case 'saved': text = inc.result === 'file' ? 'Saved as ' + inc.savedName : 'Saved to Downloads'; break;
+        case 'saved':
+          text = inc.result === 'file' ? 'Saved as ' + inc.savedName
+            : inc.blob && isIOS() ? 'Received. Tap Download to save it in the Files app.' : 'Saved to Downloads';
+          break;
         case 'failed':
           text = 'Stopped: ' + (inc.error || 'failed');
           if (!inc.everConnected && inc.error !== 'Cancelled') {
@@ -1130,7 +1141,9 @@
         } else if (RECV_ACTIVE.has(s)) {
           box.append(button('Cancel', 'danger', () => inc.cancel()));
         } else if (s === 'saved') {
-          if (inc.blob) box.append(button('Download again', '', () => saveBlob(inc.blob, inc.savedName || inc.name)));
+          // iPhone and iPad: let the tap start the download, Safari may ignore one started without it.
+          if (inc.blob) box.append(isIOS() ? button('Download', 'primary', download, 'Save it in the Files app')
+            : button('Download again', '', download));
           box.append(button('Dismiss', '', () => inc.dismiss()));
         } else if (s === 'failed') {
           box.append(button('Try again', 'primary', (e) => { if (!inc.retry()) pick(e.currentTarget); }));
@@ -1141,7 +1154,7 @@
       });
       if (s === 'saved' && inc.blob && !downloaded) {
         downloaded = true;
-        saveBlob(inc.blob, inc.savedName || inc.name);
+        if (!isIOS()) download();
       }
     };
     inc.on('update', () => { if (state.hub === hub) render(); });

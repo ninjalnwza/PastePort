@@ -84,8 +84,13 @@ Good to know:
   the file instead of starting over.
 - Receive with **Chrome or Edge on a computer**: they save straight into the folder you
   pick. Other browsers (Firefox, Safari, phones) keep the file in the browser's own storage
-  first and then download it, so they need free disk space for it twice; where that isn't
+  first and then download it, so they need free space for it twice; where that isn't
   possible, the limit is 1 GB.
+- **On iPhone or iPad** (iOS 15.2 or later, in Safari or Chrome, not a private window or an
+  app's built-in browser): tap **Download** to accept and keep the page open with the screen
+  on. When it finishes, tap **Download** again and the file goes to the Files app
+  (Downloads). For big files, set Downloads to **On My iPhone** in Safari's settings so it
+  doesn't use iCloud Drive.
 - The speed depends on the network between the two devices. Security software that
   inspects network traffic, common on company laptops, can slow it down a lot.
 - The handshake goes through the room's encrypted channel, so only devices with the room
@@ -246,6 +251,8 @@ prevents that. If the project is paused anyway (the app suddenly can't connect),
 | "Send clipboard" / auto-send does nothing | Allow the browser's clipboard permission for the site (lock icon in the address bar). |
 | A big file says **Could not connect** | The networks block direct connections between the devices. Put both on the same Wi-Fi, set up a [TURN relay](#optional-turn-relay-for-direct-transfers), or split the file into parts under 250 MB. |
 | A big file is slow | Direct transfers go as fast as the network between the devices allows. Security software that inspects traffic can slow them down a lot. |
+| "Could not save: this browser cannot save a file this big" | Open the room in Safari, Chrome or Edge, not in a private window or an app's built-in browser (LINE, Facebook...), and update the browser. On iPhone or iPad it needs iOS 15.2 or later. |
+| "Could not save: not enough free space" | Free up space on the receiving device: it needs room for the file twice (except Chrome or Edge on a computer). |
 
 ## Project layout
 
@@ -256,6 +263,7 @@ web/                 the app: static HTML/CSS/JS, installable (PWA)
   js/backend.js      Supabase RPC + Realtime client, sync, chunked file transfer
   js/app.js          UI, clipboard, paste/drop, settings
   js/p2p.js          direct browser-to-browser transfers for big files (WebRTC)
+  js/opfs-worker.js  writes received big files into browser storage where only workers can (iPhone, iPad)
   js/qr.js           QR code generator for the invite link
 supabase/setup.sql   database schema, functions, limits, permissions
 api/keepalive.js     daily Vercel Cron job that keeps the Supabase project awake
