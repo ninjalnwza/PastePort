@@ -8,19 +8,29 @@
  * transit (DTLS). When no direct path exists the connection can go through a
  * TURN relay, if one is configured (see api/turn.js).
  *
+ * If the browsers still cannot connect, and the site has a relay (relayUrl in
+ * config.js, the Worker in relay/), both switch to it: see RelayChannel. The
+ * receiver picks the relay id and key for every session and sends them with
+ * `accept`; either side switches when the direct attempt fails, the receiver
+ * also when it has not connected within DIRECT_WAIT, and tells the other side
+ * with `relay`. Once the relay worked for a file, reconnects go straight to it.
+ *
  * Signals (always carry `from` = tab id, optionally `to`):
  *   query                              a tab joined: re-announce open offers to me
- *   offer    {x, dev, n, name, size, mime}
+ *   offer    {x, dev, n, name, size, mime, rl}   rl: the sender's relay URL, if any
  *   withdraw {x, why}                  sender stopped offering x (done|cancel|error)
  *   gone     {x}                       reply to accept: x is no longer offered
  *   bye                                this tab is closing
- *   accept   {x, dev, n, s}            receiver wants x over a new session s
+ *   accept   {x, dev, n, s, r, k, ro}  receiver wants x over a new session s;
+ *                                      r, k: relay id and key (when both have the
+ *                                      same relay), ro: use only the relay
+ *   relay    {x, s}                    switch session s to the relay now
  *   decline  {x, dev, n}
  *   cancel   {x, why}                  receiver stopped (cancel|failed)
  *   saved    {x}                       receiver has the whole file
  *   sdp      {x, s, sdp}, ice {x, s, c}
- * Data channel "file": receiver sends start{off}, ack{n}, saved, cancel, error{m};
- * sender sends binary chunks, end{size}, cancel.
+ * Data channel "file" (or the relay): receiver sends start{off}, ack{n}, saved,
+ * cancel, error{m}; sender sends binary chunks, end{size}, cancel.
  */
 (function (root) {
   'use strict';
@@ -53,6 +63,12 @@
   const ICE_TTL = 10 * 60 * 1000;
   const DEFAULT_ICE = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
   const RETRY_DELAYS = [1000, 3000, 6000, 10000, 15000];
+  const DIRECT_WAIT = 10000;               // receiver: use the relay if not connected directly by then
+  const RELAY_MSG = 128 * 1024;            // relay message size
+  const RELAY_BEAT = 25000;                // heartbeat to the other browser
+  const RELAY_QUIET = 120000;              // give up on a peer silent this long (background tabs may tick once a minute)
+  const RELAY_ID = /^[0-9a-f]{32}$/;
+  const RELAY_KEY = /^[A-Za-z0-9+/]{43}=$/; // 32 bytes, base64
 
   const SENDING = new Set(['connecting', 'sending', 'reconnecting']);
   const RECEIVING = new Set(['connecting', 'receiving', 'reconnecting']);
@@ -123,6 +139,197 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Relay: when the browsers cannot connect directly, both open a WebSocket to
+  // the site's relay (relay/ in the repo), which passes messages between them.
+  // RelayChannel stands in for the data channel. Every message is encrypted
+  // with AES-256-GCM under a key the receiver makes for the session and sends
+  // inside the room-encrypted `accept`, so the relay sees only ciphertext,
+  // sizes and timing.
+  //   IV        = direction (1 send->recv, 2 recv->send), 0, 0, 0, 8-byte message counter
+  //   plaintext = type (0 bytes, 1 JSON text, 2 heartbeat) + payload
+  // ---------------------------------------------------------------------------
+  /** The relay URL from config.js (ws: or wss:, no trailing slash), or '' without one. */
+  function relayBase(cfg) {
+    const raw = cfg && cfg.relayUrl;
+    if (typeof raw !== 'string' || !raw || typeof root.WebSocket !== 'function') return '';
+    if (!(root.crypto && root.crypto.subtle)) return '';
+    try {
+      const u = new URL(raw);
+      if ((u.protocol !== 'wss:' && u.protocol !== 'ws:') || u.search || u.hash || u.username || u.password) return '';
+      return u.href.replace(/\/+$/, '');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  const textEnc = new TextEncoder();
+  const textDec = new TextDecoder();
+
+  class RelayChannel {
+    constructor(base, info, role) {
+      this.label = 'file';
+      this.binaryType = 'arraybuffer';
+      this.readyState = 'connecting';  // open once the relay says both sides are there
+      this.bufferedAmountLowThreshold = 0;
+      this.onopen = this.onmessage = this.onclose = this.onbufferedamountlow = null;
+      this._dirOut = role === 'send' ? 1 : 2;
+      this._dirIn = role === 'send' ? 2 : 1;
+      this._nOut = 0;
+      this._nIn = 0;
+      this._queued = 0;                // bytes still being encrypted
+      this._sendChain = Promise.resolve();
+      this._recvChain = Promise.resolve();
+      this._lowTimer = null;
+      this._lastIn = Date.now();
+      this._ws = null;
+      this._key = root.crypto.subtle.importKey('raw', C.base64ToBytes(info.k), 'AES-GCM', false, ['encrypt', 'decrypt']);
+      this._key.catch(() => this._close());
+      try {
+        const ws = new root.WebSocket(base + '/r/' + info.r + '?role=' + role);
+        ws.binaryType = 'arraybuffer';
+        ws.onmessage = (e) => this._onWs(e.data);
+        ws.onclose = () => this._close();
+        this._ws = ws;
+      } catch (e) {
+        console.warn('PastePort relay:', e);
+        setTimeout(() => this._close(), 0);
+      }
+      this._beatTimer = setInterval(() => this._tick(), RELAY_BEAT);
+    }
+
+    get bufferedAmount() {
+      return this._queued + (this._ws ? this._ws.bufferedAmount : 0);
+    }
+
+    send(data) {
+      if (this.readyState !== 'open') throw new DOMException('The relay is not open', 'InvalidStateError');
+      if (typeof data === 'string') this._post(1, textEnc.encode(data));
+      else if (data instanceof ArrayBuffer) this._post(0, new Uint8Array(data));
+      else if (ArrayBuffer.isView(data)) this._post(0, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      else throw new TypeError('Cannot send this through the relay');
+    }
+
+    _post(type, body) {
+      const pt = new Uint8Array(body.length + 1);
+      pt[0] = type;
+      pt.set(body, 1);
+      const iv = this._iv(this._dirOut, this._nOut++);
+      const size = pt.length;
+      this._queued += size;
+      const ct = this._key.then((k) => root.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, pt));
+      ct.catch(() => {});
+      // Encrypt in parallel, send in order. The chain never rejects.
+      this._sendChain = this._sendChain.then(() => ct).then((buf) => {
+        this._queued -= size;
+        if (this.readyState !== 'open') return;
+        try { this._ws.send(buf); } catch (_) { this._close(); }
+      }, () => {
+        this._queued -= size;
+        this._close();
+      });
+      this._watchLow();
+    }
+
+    /** Like RTCDataChannel.close(): no close event for the side that closes. */
+    close() {
+      this._shutdown();
+    }
+
+    _iv(dir, n) {
+      const iv = new Uint8Array(12);
+      const v = new DataView(iv.buffer);
+      v.setUint8(0, dir);
+      v.setUint32(4, Math.floor(n / 0x100000000));
+      v.setUint32(8, n >>> 0);
+      return iv;
+    }
+
+    _onWs(data) {
+      if (this.readyState === 'closed') return;
+      if (typeof data === 'string') {
+        if (data === 'ready') {
+          this._lastIn = Date.now();
+          this._open();
+        }
+        return;
+      }
+      if (!(data instanceof ArrayBuffer)) return;
+      this._lastIn = Date.now();
+      this._open();
+      const iv = this._iv(this._dirIn, this._nIn++);
+      const pt = this._key.then((k) => root.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, k, data));
+      pt.catch(() => {});
+      // Decrypt in parallel, deliver in order. A message that fails to decrypt ends the channel.
+      this._recvChain = this._recvChain.then(() => pt).then((buf) => this._deliver(buf), () => this._close());
+    }
+
+    _open() {
+      if (this.readyState !== 'connecting') return;
+      this.readyState = 'open';
+      if (this.onopen) {
+        try { this.onopen(); } catch (e) { console.error(e); }
+      }
+    }
+
+    _deliver(buf) {
+      if (this.readyState !== 'open') return;
+      const type = buf.byteLength ? new Uint8Array(buf, 0, 1)[0] : -1;
+      let data;
+      if (type === 2) return;
+      if (type === 0) data = new Uint8Array(buf, 1);
+      else if (type === 1) data = textDec.decode(new Uint8Array(buf, 1));
+      else { this._close(); return; }
+      if (this.onmessage) {
+        try { this.onmessage({ data }); } catch (e) { console.error(e); }
+      }
+    }
+
+    /** Fires onbufferedamountlow once the buffer drains (WebSockets have no event for it). */
+    _watchLow() {
+      if (this._lowTimer || this.bufferedAmount <= this.bufferedAmountLowThreshold) return;
+      this._lowTimer = setInterval(() => {
+        if (this.readyState === 'open' && this.bufferedAmount > this.bufferedAmountLowThreshold) return;
+        clearInterval(this._lowTimer);
+        this._lowTimer = null;
+        if (this.readyState === 'open' && this.onbufferedamountlow) this.onbufferedamountlow();
+      }, 25);
+    }
+
+    /**
+     * Heartbeat through the relay to the other browser, which keeps the socket
+     * busy for proxies and shows that the peer is still there: the relay may
+     * not notice when a socket drops without closing.
+     */
+    _tick() {
+      if (this.readyState === 'closed') return;
+      if (Date.now() - this._lastIn > RELAY_QUIET) { this._close(); return; }
+      if (this.readyState === 'open') this._post(2, new Uint8Array(0));
+    }
+
+    _close() {
+      if (this.readyState === 'closed') return;
+      this._shutdown();
+      if (this.onclose) {
+        try { this.onclose(); } catch (e) { console.error(e); }
+      }
+    }
+
+    _shutdown() {
+      if (this.readyState === 'closed') return;
+      this.readyState = 'closed';
+      clearInterval(this._beatTimer);
+      clearInterval(this._lowTimer);
+      this._lowTimer = null;
+      const ws = this._ws;
+      this._ws = null;
+      if (ws) {
+        ws.onmessage = ws.onclose = null;
+        try { ws.close(1000); } catch (_) {}
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Small helpers
   // ---------------------------------------------------------------------------
   /** Transfer speed over the last few seconds. */
@@ -178,7 +385,7 @@
   // Session: one RTCPeerConnection + data channel between two tabs.
   // ---------------------------------------------------------------------------
   class Session {
-    constructor(hub, id, peerTab, x) {
+    constructor(hub, id, peerTab, x, relayInfo) {
       this.hub = hub;
       this.id = id;
       this.peerTab = peerTab;
@@ -188,21 +395,25 @@
       this.ready = false;        // remote description set
       this.live = false;         // data is flowing
       this.dead = false;
+      this.relay = false;        // switched to the relay
+      this.relayInfo = relayInfo && hub.relayUrl ? relayInfo : null;  // {r, k} from accept
       this._chain = Promise.resolve();
       this._iceIn = [];
       this._iceOut = [];
       this._iceTimer = null;
       this._graceTimer = null;
+      this._directTimer = null;
       hub.sessions.set(id, this);
-      this._setupTimer = setTimeout(() => this.fail('Could not connect'), SETUP_TIMEOUT);
+      this._setupTimer = setTimeout(() => this._setupExpired(), SETUP_TIMEOUT);
     }
 
     fail() {}
     _killed() {}
+    _wire() {}
 
     _run(fn) {
-      this._chain = this._chain.then(() => (this.dead ? null : fn())).catch((e) => {
-        if (this.dead) return;
+      this._chain = this._chain.then(() => (this.dead || this.relay ? null : fn())).catch((e) => {
+        if (this.dead || this.relay) return;
         console.warn('PastePort direct transfer:', e);
         this.fail('Could not connect');
       });
@@ -214,7 +425,7 @@
 
     async createPc() {
       const servers = await iceServers(this.hub.cfg);
-      if (this.dead) return null;
+      if (this.dead || this.relay) return null;
       const pc = new RTCPeerConnection({ iceServers: servers });
       this.pc = pc;
       pc.onicecandidate = (e) => this._localIce(e.candidate);
@@ -237,7 +448,7 @@
     _sendIce() {
       clearTimeout(this._iceTimer);
       this._iceTimer = null;
-      if (this.dead || !this._iceOut.length) return;
+      if (this.dead || this.relay || !this._iceOut.length) return;
       const c = this._iceOut;
       this._iceOut = [];
       this.hub._post({ t: 'ice', x: this.x, s: this.id, to: this.peerTab, c });
@@ -258,18 +469,61 @@
     }
 
     _watch() {
-      if (this.dead || !this.pc) return;
+      if (this.dead || this.relay || !this.pc) return;
       const st = this.pc.connectionState || this.pc.iceConnectionState;
       if (st === 'failed' || st === 'closed') {
+        if (!this.live && this.useRelay(true)) return;
         this.fail(this.live ? 'Connection lost' : 'Could not connect');
       } else if (st === 'disconnected') {
         if (!this._graceTimer) {
-          this._graceTimer = setTimeout(() => { this._graceTimer = null; this.fail('Connection lost'); }, DISCONNECT_GRACE);
+          this._graceTimer = setTimeout(() => {
+            this._graceTimer = null;
+            if (!this.live && this.useRelay(true)) return;
+            this.fail('Connection lost');
+          }, DISCONNECT_GRACE);
         }
       } else if (st === 'connected' || st === 'completed') {
         clearTimeout(this._graceTimer);
         this._graceTimer = null;
       }
+    }
+
+    _setupExpired() {
+      if (this.dead || this.live) return;
+      if (this.useRelay(true)) return;
+      this.fail('Could not connect');
+    }
+
+    /** The data channel (or relay) closed. */
+    _closed() {
+      if (this.dead) return;
+      if (this.live) { this.fail('Connection lost'); return; }
+      if (this.useRelay(true)) return;
+      this.fail(this.relay ? 'Could not connect' : 'Connection lost');
+    }
+
+    /**
+     * Give up on the direct connection and use the relay instead. Only before
+     * data flows; `tell` lets the other side know. Returns false if it can't.
+     */
+    useRelay(tell) {
+      if (this.dead || this.relay || this.live || !this.relayInfo) return false;
+      this.relay = true;
+      clearTimeout(this._graceTimer);
+      clearTimeout(this._iceTimer);
+      clearTimeout(this._directTimer);
+      this._graceTimer = this._iceTimer = this._directTimer = null;
+      this._iceIn = [];
+      this._iceOut = [];
+      closeChannel(this.dc);
+      closePc(this.pc);
+      this.dc = null;
+      this.pc = null;
+      if (tell) this.hub._post({ t: 'relay', x: this.x, s: this.id, to: this.peerTab });
+      clearTimeout(this._setupTimer);
+      this._setupTimer = setTimeout(() => this._setupExpired(), SETUP_TIMEOUT);
+      this._wire(new RelayChannel(this.hub.relayUrl, this.relayInfo, this.role));
+      return true;
     }
 
     sendCtl(obj) {
@@ -284,27 +538,34 @@
       clearTimeout(this._setupTimer);
       clearTimeout(this._graceTimer);
       clearTimeout(this._iceTimer);
+      clearTimeout(this._directTimer);
       if (this.hub.sessions.get(this.id) === this) this.hub.sessions.delete(this.id);
-      const dc = this.dc;
-      const pc = this.pc;
-      if (dc) {
-        dc.onopen = dc.onmessage = dc.onclose = dc.onbufferedamountlow = null;
-        try { dc.close(); } catch (_) {}
-      }
-      if (pc) {
-        pc.onicecandidate = pc.onconnectionstatechange = pc.oniceconnectionstatechange = pc.ondatachannel = null;
-        try { pc.close(); } catch (_) {}
-      }
+      closeChannel(this.dc);
+      closePc(this.pc);
       this._killed();
     }
   }
 
+  /** Detach and close a data channel (or RelayChannel) without hearing back from it. */
+  function closeChannel(dc) {
+    if (!dc) return;
+    dc.onopen = dc.onmessage = dc.onclose = dc.onbufferedamountlow = null;
+    try { dc.close(); } catch (_) {}
+  }
+
+  function closePc(pc) {
+    if (!pc) return;
+    pc.onicecandidate = pc.onconnectionstatechange = pc.oniceconnectionstatechange = pc.ondatachannel = null;
+    try { pc.close(); } catch (_) {}
+  }
+
   /** Sender side: offers a data channel and pumps the file through it. */
   class SendSession extends Session {
-    constructor(out, rec, id) {
-      super(out.hub, id, rec.tab, out.id);
+    constructor(out, rec, id, relayInfo) {
+      super(out.hub, id, rec.tab, out.id, relayInfo);
       this.out = out;
       this.rec = rec;
+      this.role = 'send';
       this.pos = 0;              // next byte to send
       this.acked = 0;            // bytes the receiver has saved
       this._wake = null;
@@ -316,27 +577,30 @@
     start() {
       this._run(async () => {
         const pc = await this.createPc();
-        if (!pc) return;
-        const dc = pc.createDataChannel('file', { ordered: true });
-        this.dc = dc;
-        dc.binaryType = 'arraybuffer';
-        dc.bufferedAmountLowThreshold = LOW_WATER;
-        dc.onbufferedamountlow = () => this._wakeUp();
-        dc.onmessage = (e) => this._onMessage(e.data);
-        dc.onclose = () => this.fail('Connection lost');
+        if (!pc || this.relay) return;
+        this._wire(pc.createDataChannel('file', { ordered: true }));
         const offer = await pc.createOffer();
-        if (this.dead) return;
+        if (this.dead || this.relay) return;
         await pc.setLocalDescription(offer);
-        if (this.dead) return;
+        if (this.dead || this.relay) return;
         const d = pc.localDescription;
         this.hub._post({ t: 'sdp', x: this.x, s: this.id, to: this.peerTab, sdp: { type: d.type, sdp: d.sdp } });
       });
     }
 
+    _wire(dc) {
+      this.dc = dc;
+      dc.binaryType = 'arraybuffer';
+      dc.bufferedAmountLowThreshold = LOW_WATER;
+      dc.onbufferedamountlow = () => this._wakeUp();
+      dc.onmessage = (e) => this._onMessage(e.data);
+      dc.onclose = () => this._closed();
+    }
+
     async onSdp(sdp) {
       if (!this.pc || this.ready || !sdp || sdp.type !== 'answer' || typeof sdp.sdp !== 'string') return;
       await this.pc.setRemoteDescription({ type: 'answer', sdp: sdp.sdp });
-      if (this.dead) return;
+      if (this.dead || this.relay) return;
       this.ready = true;
       this._drainIce();
     }
@@ -372,6 +636,7 @@
       this.pos = this.acked = off;
       const rec = this.rec;
       rec.everConnected = true;
+      rec.via = this.relay ? 'relay' : 'direct';
       rec.bytes = off;
       rec.meter.reset();
       rec.meter.add(off);
@@ -387,6 +652,7 @@
     }
 
     _msgSize() {
+      if (this.relay) return RELAY_MSG;
       const max = this.pc && this.pc.sctp && this.pc.sctp.maxMessageSize;
       if (typeof max !== 'number' || !(max > 0)) return 16 * 1024;
       return Math.min(MSG_SIZE, max);
@@ -456,9 +722,10 @@
 
   /** Receiver side: answers, receives chunks and writes them to the sink. */
   class RecvSession extends Session {
-    constructor(inc, id) {
-      super(inc.hub, id, inc.from, inc.id);
+    constructor(inc, id, relayInfo) {
+      super(inc.hub, id, inc.from, inc.id, relayInfo);
       this.inc = inc;
+      this.role = 'recv';
       this.sink = inc.sink;
       this.pos = 0;              // bytes received (written or batched)
       this.batch = [];
@@ -466,6 +733,13 @@
       this.ended = false;
       this.progressed = false;
       this._lastFlush = 0;
+      if (this.relayInfo) {
+        const wait = Number.isFinite(this.hub.cfg.directWait) ? this.hub.cfg.directWait : DIRECT_WAIT;
+        this._directTimer = setTimeout(() => {
+          this._directTimer = null;
+          if (!this.live) this.useRelay(true);
+        }, wait);
+      }
     }
 
     fail(msg) { if (!this.dead) this.inc._sessionFailed(this, msg); }
@@ -473,18 +747,23 @@
     async onSdp(sdp) {
       if (this.pc || !sdp || sdp.type !== 'offer' || typeof sdp.sdp !== 'string') return;
       const pc = await this.createPc();
-      if (!pc) return;
+      if (!pc || this.relay) return;
       pc.ondatachannel = (e) => this._attach(e.channel);
       await pc.setRemoteDescription({ type: 'offer', sdp: sdp.sdp });
-      if (this.dead) return;
+      if (this.dead || this.relay) return;
       this.ready = true;
       this._drainIce();
       const answer = await pc.createAnswer();
-      if (this.dead) return;
+      if (this.dead || this.relay) return;
       await pc.setLocalDescription(answer);
-      if (this.dead) return;
+      if (this.dead || this.relay) return;
       const d = pc.localDescription;
       this.hub._post({ t: 'sdp', x: this.x, s: this.id, to: this.peerTab, sdp: { type: d.type, sdp: d.sdp } });
+    }
+
+    _wire(ch) {
+      this.inc.relayTried = true;
+      this._attach(ch);
     }
 
     _attach(dc) {
@@ -492,7 +771,7 @@
       this.dc = dc;
       dc.binaryType = 'arraybuffer';
       dc.onmessage = (e) => this._onMessage(e.data);
-      dc.onclose = () => this.fail('Connection lost');
+      dc.onclose = () => this._closed();
       if (dc.readyState === 'open') this._onOpen();
       else dc.onopen = () => this._onOpen();
     }
@@ -501,8 +780,12 @@
       if (this.dead || this.live) return;
       this.live = true;
       clearTimeout(this._setupTimer);
+      clearTimeout(this._directTimer);
+      this._directTimer = null;
       const inc = this.inc;
       inc.everConnected = true;
+      inc.via = this.relay ? 'relay' : 'direct';
+      if (this.relay) inc.relayWorked = true;
       this.pos = this.sink.written;
       this._lastFlush = Date.now();
       inc.bytes = this.pos;
@@ -617,6 +900,7 @@
       if (this.state !== 'open') return;
       const room = this.hub.room;
       const m = { t: 'offer', x: this.id, dev: room.deviceId, n: room.deviceName, name: this.name, size: this.size, mime: this.mime };
+      if (this.hub.relayUrl) m.rl = this.hub.relayUrl;
       if (to) m.to = to;
       this.hub._post(m);
     }
@@ -625,7 +909,7 @@
       let rec = this.recs.get(m.from);
       if (!rec) {
         rec = {
-          tab: m.from, dev: '', name: 'Device', state: 'waiting', bytes: 0, error: null,
+          tab: m.from, dev: '', name: 'Device', state: 'waiting', bytes: 0, error: null, via: null,
           everConnected: false, done: false, sess: null, sid: null, waitTimer: null, meter: new Meter(),
         };
         this.recs.set(m.from, rec);
@@ -656,8 +940,10 @@
         rec.done = false;
         rec.error = null;
         rec.state = rec.everConnected ? 'reconnecting' : 'connecting';
-        rec.sess = new SendSession(this, rec, m.s);
-        rec.sess.start();
+        const relay = typeof m.r === 'string' && RELAY_ID.test(m.r) && typeof m.k === 'string' && RELAY_KEY.test(m.k)
+          ? { r: m.r, k: m.k } : null;
+        rec.sess = new SendSession(this, rec, m.s, relay);
+        if (!(m.ro && rec.sess.useRelay(false))) rec.sess.start();
         this._update();
         return;
       }
@@ -798,6 +1084,10 @@
       this.blob = null;          // set when the browser still has to download it
       this.canResume = false;
       this.everConnected = false;
+      this.via = null;           // 'direct' | 'relay' once connected
+      this.rl = typeof m.rl === 'string' && m.rl.length <= 300 ? m.rl : '';  // the sender's relay
+      this.relayTried = false;
+      this.relayWorked = false;  // reconnect straight through the relay
       this.sink = null;
       this.sess = null;
       this.failures = 0;
@@ -825,6 +1115,7 @@
       this.canResume = false;
       this.result = null;
       this.blob = null;
+      this.relayTried = this.relayWorked = false;
       this._connect();
       return true;
     }
@@ -834,6 +1125,7 @@
       if (this.closed || this.state !== 'failed' || !this.canResume || !this.sink || this.sink.failed) return false;
       this.failures = 0;
       this.error = null;
+      this.relayTried = this.relayWorked = false;
       this._connect();
       return true;
     }
@@ -886,10 +1178,17 @@
       this.hub._busyCheck();
       try { await this.writeChain; } catch (_) {}
       if (token !== this._token || this.closed || this.hub.closed) return;
-      const sess = new RecvSession(this, randomHex(8));
+      // Relay id and key for this session, when the sender uses the same relay.
+      const relay = this.rl && this.rl === this.hub.relayUrl
+        ? { r: randomHex(16), k: C.bytesToBase64(root.crypto.getRandomValues(new Uint8Array(32))) } : null;
+      const sess = new RecvSession(this, randomHex(8), relay);
       this.sess = sess;
       const room = this.hub.room;
-      this.hub._post({ t: 'accept', x: this.id, to: this.from, dev: room.deviceId, n: room.deviceName, s: sess.id });
+      const m = { t: 'accept', x: this.id, to: this.from, dev: room.deviceId, n: room.deviceName, s: sess.id };
+      const relayOnly = !!relay && this.relayWorked;
+      if (relay) Object.assign(m, { r: relay.r, k: relay.k }, relayOnly ? { ro: 1 } : {});
+      this.hub._post(m);
+      if (relayOnly) sess.useRelay(false);
     }
 
     /** Kill the current session, keeping what it already received. */
@@ -1033,6 +1332,7 @@
       super();
       this.room = room;
       this.cfg = cfg || {};
+      this.relayUrl = relayBase(this.cfg);
       this.tab = randomHex(8);
       this.outgoing = new Map();   // x -> Outgoing
       this.incoming = new Map();   // senderTab:x -> Incoming
@@ -1158,6 +1458,11 @@
         case 'ice': {
           const sess = this.sessions.get(m.s);
           if (sess && sess.peerTab === m.from && sess.x === x) sess.queue(m);
+          break;
+        }
+        case 'relay': {
+          const sess = this.sessions.get(m.s);
+          if (sess && sess.peerTab === m.from && sess.x === x) sess.useRelay(false);
           break;
         }
         default:

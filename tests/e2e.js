@@ -359,8 +359,9 @@ async function main() {
     const direct = (page, name) => page.locator('#uploads .item.p2p', { hasText: name });
     const statusOf = (card, text) => card.locator('.p2p-status', { hasText: text });
     const picked = (page, name) => page.evaluate((n) => window.__picker.files[n] || null, name);
-    async function sendDirectFile(name, bytes) {
-      const data = crypto.randomBytes(bytes);
+    // fill: one byte value for the whole file instead of random bytes.
+    async function sendDirectFile(name, bytes, fill) {
+      const data = fill === undefined ? crypto.randomBytes(bytes) : Buffer.alloc(bytes, fill);
       const file = path.join(tmp, name);
       fs.writeFileSync(file, data);
       await A.page.setInputFiles('#file-input', file);
@@ -390,6 +391,7 @@ async function main() {
     await step('direct transfer: a big file goes browser to browser, is saved where the user picks, never stored', async () => {
       await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; });
       const begins = server.stats.rpc.clip_file_begin || 0;
+      const relayed = server.stats.relay.connections;
       const hash = await sendDirectFile('big-video.bin', 5 * 1024 * 1024);
       const out = direct(A.page, 'big-video.bin');
       await statusOf(out, 'Waiting for PC-B to accept').waitFor({ timeout: 10000 });
@@ -403,6 +405,7 @@ async function main() {
       await statusOf(out, 'Received by PC-B').waitFor({ timeout: 10000 });
       assert.strictEqual(await out.getAttribute('data-state'), 'done');
       assert.strictEqual(server.stats.rpc.clip_file_begin || 0, begins, 'the file went through the server');
+      assert.strictEqual(server.stats.relay.connections, relayed, 'the file went through the relay');
       assert.strictEqual(await itemWith(A.page, 'big-video.bin').count(), 0);
       assert.strictEqual(await itemWith(B.page, 'big-video.bin').count(), 0);
       await dismissBoth('big-video.bin');
@@ -575,6 +578,64 @@ async function main() {
       });
       assert.match(errors[0], /^not enough free space\. This file needs 3\.0 GB and this browser can only use 1\.5 GB more/);
       assert.match(errors[1], /^this browser cannot save a file this big\. .*update iOS/);
+    });
+
+    // ---- The relay, for browsers that cannot connect directly. __blockDirect on
+    // both pages stops direct connections; directWait makes B switch after 1.5 s.
+    const pcCounts = () => Promise.all([A.page, B.page].map((p) => p.evaluate(() => window.__pcs.length)));
+
+    await step('relay: when the browsers cannot connect directly, the file goes through the relay, encrypted end to end', async () => {
+      await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; window.__blockDirect = true; });
+      await B.page.evaluate(() => { window.CLIPSHARE_CONFIG.directWait = 1500; window.__blockDirect = true; window.__picker.delay = 200; });
+      const begins = server.stats.rpc.clip_file_begin || 0;
+      const before = Object.assign({}, server.stats.relay);
+      // All zeros, so file bytes the relay could read would stand out (plainFrames).
+      // Bigger than the sender's 16 MB window, so B stays on "Receiving" for a while.
+      const size = 40 * 1024 * 1024;
+      const hash = await sendDirectFile('relayed.bin', size, 0);
+      const inc = direct(B.page, 'relayed.bin');
+      await inc.locator('button', { hasText: 'Save' }).click();
+      await statusOf(inc, 'Receiving through the relay, end-to-end encrypted').waitFor({ timeout: 30000 });
+      const out = direct(A.page, 'relayed.bin');
+      await statusOf(out, 'Sending through the relay, end-to-end encrypted').waitFor({ timeout: 10000 });
+      await B.page.evaluate(() => { window.__picker.delay = 0; });
+      await statusOf(inc, 'Saved as relayed.bin').waitFor({ timeout: 60000 });
+      const saved = await picked(B.page, 'relayed.bin');
+      assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', size, hash]);
+      await statusOf(out, 'Received by PC-B').waitFor({ timeout: 10000 });
+      const relay = server.stats.relay;
+      assert.strictEqual(relay.connections - before.connections, 2, 'relay connections');
+      assert.ok(relay.bytes - before.bytes >= size, 'the relay carried only ' + (relay.bytes - before.bytes) + ' bytes');
+      assert.strictEqual(relay.plainFrames, before.plainFrames, 'the relay saw unencrypted file bytes');
+      assert.strictEqual(server.stats.rpc.clip_file_begin || 0, begins, 'the file went through the server');
+      await dismissBoth('relayed.bin');
+    });
+
+    await step('relay: a dropped relay connection resumes where it stopped, straight through the relay', async () => {
+      try {
+        await B.page.evaluate(() => { window.__picker.delay = 100; });
+        const hash = await sendDirectFile('relay-drop.bin', 40 * 1024 * 1024);
+        const inc = direct(B.page, 'relay-drop.bin');
+        await inc.locator('button', { hasText: 'Save' }).click();
+        await statusOf(inc, 'through the relay').waitFor({ timeout: 30000 });
+        await B.page.waitForFunction(() => (window.__picker.files['relay-drop.bin'] || {}).size >= 4 * 1048576, null, { timeout: 60000 });
+        const pcs = await pcCounts();
+        const conns = server.stats.relay.connections;
+        await fetch(url + '/__mock/relay?drop=1');
+        await statusOf(inc, 'Reconnecting').waitFor({ timeout: 10000 });
+        await B.page.evaluate(() => { window.__picker.delay = 0; });
+        await statusOf(inc, 'Saved as relay-drop.bin').waitFor({ timeout: 120000 });
+        const saved = await picked(B.page, 'relay-drop.bin');
+        assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', 40 * 1024 * 1024, hash]);
+        assert.strictEqual(saved.log.filter((at) => at === 0).length, 1, 'started over instead of resuming');
+        assert.strictEqual(server.stats.relay.connections - conns, 2, 'did not reconnect through the relay');
+        assert.deepStrictEqual(await pcCounts(), pcs, 'tried a direct connection again');
+        await statusOf(direct(A.page, 'relay-drop.bin'), 'Received by PC-B').waitFor({ timeout: 10000 });
+        await dismissBoth('relay-drop.bin');
+      } finally {
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; window.__blockDirect = false; });
+        await B.page.evaluate(() => { delete window.CLIPSHARE_CONFIG.directWait; window.__blockDirect = false; window.__picker.delay = 0; });
+      }
     });
 
     await step('clear room empties both feeds', async () => {

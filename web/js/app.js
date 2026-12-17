@@ -1041,8 +1041,9 @@
       if (o.state === 'open') {
         const others = room ? (room.peers || []).filter((p) => !p.self) : [];
         const waiting = o.waitingFor();
+        const relayed = sending.some((r) => r.state === 'sending' && r.via === 'relay');
         if (!room || !room.realtimeJoined) text = 'Waiting for a live connection to the room...';
-        else if (sending.length) text = got + 'Sending directly. Keep this page open.';
+        else if (sending.length) text = got + (relayed ? 'Sending through the relay, end-to-end encrypted.' : 'Sending directly.') + ' Keep this page open.';
         else if (!others.length) text = got + 'Waiting for another device to join this room. Keep this page open.';
         else if (waiting.length) text = got + 'Waiting for ' + listNames(waiting) + ' to accept. Keep this page open.';
         else text = got + 'Keep this page open.';
@@ -1111,7 +1112,9 @@
           break;
         case 'connecting': text = 'Connecting to ' + inc.sender + '...'; break;
         case 'receiving':
-          text = 'Receiving directly. Keep this page open.';
+          text = inc.via === 'relay'
+            ? 'Receiving through the relay, end-to-end encrypted. Keep this page open.'
+            : 'Receiving directly. Keep this page open.';
           line = progressText(inc.bytes, inc.size, inc.meter);
           break;
         case 'reconnecting': text = 'Connection lost. Reconnecting... (' + percent(inc.bytes, inc.size) + ')'; break;
@@ -1123,7 +1126,9 @@
         case 'failed':
           text = 'Stopped: ' + (inc.error || 'failed');
           if (!inc.everConnected && inc.error !== 'Cancelled') {
-            text += '. The devices could not connect directly. Try both on the same Wi-Fi, or a different network.';
+            text += inc.relayTried
+              ? '. The devices could not connect, directly or through the relay. Check that both are online, then try again.'
+              : '. The devices could not connect directly. Try both on the same Wi-Fi, or a different network.';
           }
           break;
         default: text = inc.error || 'No longer available';

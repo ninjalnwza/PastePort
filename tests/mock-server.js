@@ -7,7 +7,9 @@
  *                                 --pg the real setup.sql running in PGlite
  *   - WS   /realtime/v1/websocket: Phoenix channel protocol (vsn 1.0.0) with
  *                                  broadcast + presence, like Supabase Realtime
- *   - /__mock/*                 : test controls
+ *   - WS   /relay/r/<id>         : the direct-transfer relay, like ../relay
+ *   - /__mock/*                 : test controls (/__mock/relay?drop=1 cuts every
+ *                                 relay connection without a close frame)
  *
  * Run: node mock-server.js [port] [--pg]     (binds to 127.0.0.1 only)
  */
@@ -71,7 +73,7 @@ function createMockServer(options) {
   const control = { wsEnabled: true, rejectAccessToken: false, failRpc: null, beginWait: 0 };
   let db;
   let pgRest = null;                      // set by listen() when opts.pg
-  const stats = { rpc: {}, wsConnections: 0, joins: 0, broadcasts: 0 };
+  const stats = { rpc: {}, wsConnections: 0, joins: 0, broadcasts: 0, relay: { connections: 0, frames: 0, bytes: 0, plainFrames: 0 } };
   const sockets = new Set();
   const topics = new Map();               // topic -> Map(ws -> {joinRef, key, meta, phxRef})
 
@@ -293,6 +295,7 @@ function createMockServer(options) {
         supabaseUrl: 'http://' + req.headers.host, supabaseKey: opts.key,
         // Direct transfers between two local browsers need no STUN/TURN server.
         iceServers: [],
+        relayUrl: 'ws://' + req.headers.host + '/relay',
       }) + ';\n';
       res.writeHead(200, siteHeaders(pathname, { 'Content-Type': MIME['.js'], 'Cache-Control': 'no-store' }));
       res.end(body);
@@ -465,6 +468,8 @@ function createMockServer(options) {
       await reset();
     } else if (what === 'fail') {
       control.failRpc = { fn: url.searchParams.get('fn'), status: Number(url.searchParams.get('status') || 500), count: Number(url.searchParams.get('count') || 1) };
+    } else if (what === 'relay') {
+      if (url.searchParams.get('drop') === '1') dropRelays();
     }
     const counts = pgRest ? await pgRest.counts() : { items: db.items.size, seq: db.seq };
     sendJson(res, 200, {
@@ -473,12 +478,72 @@ function createMockServer(options) {
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Relay, like relay/src/index.js: WS /relay/r/<32 hex>?role=send|recv pairs
+  // two sockets and passes binary messages between them.
+  // ---------------------------------------------------------------------------
+  const relayWss = new WebSocketServer({ noServer: true });
+  const relays = new Map();               // id -> {send, recv}
+  const ZERO_RUN = Buffer.alloc(64);      // in a frame, a sign of unencrypted file bytes
+
+  function relayUpgrade(req, socket, head, id, role) {
+    const taken = relays.get(id);
+    if (taken && taken[role]) return false;
+    relayWss.handleUpgrade(req, socket, head, (ws) => {
+      let pair = relays.get(id);
+      if (!pair) { pair = { send: null, recv: null }; relays.set(id, pair); }
+      if (pair[role]) { ws.close(1008); return; }
+      pair[role] = ws;
+      stats.relay.connections++;
+      const other = role === 'send' ? 'recv' : 'send';
+      const closeAll = () => {
+        if (relays.get(id) === pair) relays.delete(id);
+        for (const r of ['send', 'recv']) {
+          const s = pair[r];
+          pair[r] = null;
+          if (s) { try { s.close(1000); } catch (_) { /* ignore */ } }
+        }
+      };
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) return;
+        stats.relay.frames++;
+        stats.relay.bytes += data.length;
+        if (data.indexOf(ZERO_RUN) !== -1) stats.relay.plainFrames++;
+        const peer = pair[other];
+        if (peer && peer.readyState === 1) peer.send(data, { binary: true });
+        else closeAll();
+      });
+      ws.on('close', closeAll);
+      ws.on('error', closeAll);
+      if (pair[other]) {
+        pair[other].send('ready');
+        ws.send('ready');
+      }
+    });
+    return true;
+  }
+
+  function dropRelays() {
+    for (const pair of relays.values()) {
+      for (const s of [pair.send, pair.recv]) if (s) s.terminate();
+    }
+    relays.clear();
+  }
+
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
     const reject = (code, text) => {
       socket.write('HTTP/1.1 ' + code + ' ' + text + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       socket.destroy();
     };
+    const relay = /^\/relay\/r\/([0-9a-f]{32})$/.exec(url.pathname);
+    if (relay) {
+      const role = url.searchParams.get('role');
+      if (role !== 'send' && role !== 'recv') return reject(400, 'Bad Request');
+      if (req.headers.origin !== 'http://' + req.headers.host) return reject(403, 'Forbidden');
+      if (!relayUpgrade(req, socket, head, relay[1], role)) return reject(409, 'Conflict');
+      return;
+    }
     if (url.pathname !== '/realtime/v1/websocket') return reject(404, 'Not Found');
     if (!control.wsEnabled) return reject(503, 'Service Unavailable');
     if (url.searchParams.get('apikey') !== opts.key) return reject(401, 'Unauthorized');
@@ -506,7 +571,9 @@ function createMockServer(options) {
     },
     async close() {
       dropAllSockets();
+      dropRelays();
       wss.close();
+      relayWss.close();
       await new Promise((resolve) => server.close(() => resolve()));
       if (pgRest) await pgRest.db.close();
     },

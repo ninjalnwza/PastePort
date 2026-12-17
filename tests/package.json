@@ -12,6 +12,7 @@
     "e2e": "node e2e.js",
     "e2e:pg": "node e2e.js --pg",
     "live": "node live-test.js",
+    "relay": "node relay-test.js",
     "test": "node crypto-vectors.js && node qr-test.js && node sql-test.js && node e2e.js && node e2e.js --pg"
   },
   "devDependencies": {

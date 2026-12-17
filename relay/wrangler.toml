@@ -1,0 +1,18 @@
+# PastePort relay (src/index.js). Deploy with: npx wrangler deploy
+# Runs on the Cloudflare Workers free plan (Durable Objects included).
+name = "pasteport-relay"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+[vars]
+# Sites allowed to use this relay, comma separated ("*" allows any site).
+ALLOWED_ORIGINS = "https://pasteport.vercel.app"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "Relay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Relay"]

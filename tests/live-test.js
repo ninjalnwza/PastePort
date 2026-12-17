@@ -8,7 +8,8 @@
  * hands out ICE servers. Then two browser "computers" (system Chrome, fake
  * in-page clipboard and save dialog) exchange text and a file in a new random
  * room, an emulated phone joins it through its QR code, and a file goes
- * directly from one browser to the other.
+ * directly from one browser to the other, and another through the relay when
+ * config.js has a relayUrl.
  * That room is cleared at the end; nothing else is
  * touched. HEADED=1 to watch, PW_CHANNEL=msedge to use Edge. Behind a
  * TLS-inspecting proxy, set NODE_OPTIONS=--use-system-ca first.
@@ -326,6 +327,55 @@ async function main() {
       } finally {
         A.page.off('request', watch);
         await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; }).catch(() => {});
+      }
+    });
+
+    await step('relay: when the browsers cannot connect directly, a file goes through the relay', async () => {
+      if (!cfg.relayUrl) { console.log('        skipped: no relayUrl in config.js'); return; }
+      const name = 'live-relay.bin';
+      const data = crypto.randomBytes(3 * 1024 * 1024);
+      const file = path.join(tmp, name);
+      fs.writeFileSync(file, data);
+      const direct = (page) => page.locator('#uploads .item.p2p', { hasText: name });
+      const statusOf = (card, text) => card.locator('.p2p-status', { hasText: text });
+      const relayHost = new URL(cfg.relayUrl).host;
+      // Bytes each page got from the relay.
+      const got = { A: 0, B: 0 };
+      const watchers = [['A', A.page], ['B', B.page]].map(([key, page]) => {
+        const fn = (ws) => {
+          const u = new URL(ws.url());
+          if (u.host !== relayHost || !/\/r\/[0-9a-f]{32}$/.test(u.pathname)) return;
+          ws.on('framereceived', (f) => { if (typeof f.payload !== 'string') got[key] += f.payload.length; });
+        };
+        page.on('websocket', fn);
+        return () => page.off('websocket', fn);
+      });
+      try {
+        // __blockDirect stops direct connections; directWait: B switches after 1.5 s.
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; window.__blockDirect = true; });
+        await B.page.evaluate(() => { window.CLIPSHARE_CONFIG.directWait = 1500; window.__blockDirect = true; });
+        const t0 = Date.now();
+        await A.page.setInputFiles('#file-input', file);
+        const out = direct(A.page);
+        const inc = direct(B.page);
+        await statusOf(inc, 'not stored on the server').waitFor({ timeout: 15000 });
+        await inc.locator('button', { hasText: 'Save' }).click();
+        await statusOf(inc, 'Saved as ' + name).waitFor({ timeout: 120000 });
+        const saved = await B.page.evaluate((n) => window.__picker.files[n] || null, name);
+        assert.ok(saved, 'nothing was saved');
+        assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', data.length, sha256(data)]);
+        await statusOf(out, 'Received by LiveTest-B').waitFor({ timeout: 15000 });
+        console.log('        transferred in ' + (Date.now() - t0) + ' ms');
+        assert.ok(got.B >= data.length, 'B got only ' + got.B + ' bytes from the relay');
+        assert.ok(got.A > 0, 'A got nothing from the relay');
+        for (const card of [out, inc]) {
+          await card.locator('button', { hasText: 'Dismiss' }).click();
+          await card.waitFor({ state: 'detached', timeout: 5000 });
+        }
+      } finally {
+        for (const off of watchers) off();
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; window.__blockDirect = false; }).catch(() => {});
+        await B.page.evaluate(() => { delete window.CLIPSHARE_CONFIG.directWait; window.__blockDirect = false; }).catch(() => {});
       }
     });
 

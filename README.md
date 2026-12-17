@@ -17,7 +17,8 @@ https://clipshare-two.vercel.app, redirects there.
 Both computers only make outgoing HTTPS/WebSocket connections, so it works across
 different networks, VPNs and firewalls. No LAN, port forwarding or admin rights needed.
 Files over 250 MB are the exception: they go [directly from one browser to the
-other](#big-files-direct-transfer) and are never stored on the server.
+other](#big-files-direct-transfer), or through an end-to-end encrypted relay when the
+networks don't allow that, and are never stored on the server.
 
 ## Using it
 
@@ -67,7 +68,8 @@ Tips:
 ## Big files: direct transfer
 
 Files over 250 MB are not uploaded. They go straight from one browser to the other
-(WebRTC), so there is no size limit and nothing is stored on the server.
+(WebRTC), or through the [relay](#optional-relay-for-direct-transfers) when the networks
+don't allow that, so there is no size limit and nothing is stored on the server.
 
 1. Send the file as usual. Its card says **Waiting for *device* to accept**.
 2. On the other device click **Save…** and choose where to put it, or **Decline**. (Browsers
@@ -95,10 +97,13 @@ Good to know:
   inspects network traffic, common on company laptops, can slow it down a lot.
 - The handshake goes through the room's encrypted channel, so only devices with the room
   code can connect, and WebRTC encrypts the file data on the way (DTLS).
-- It needs the devices to reach each other: the same Wi-Fi or LAN, or most home
-  connections. Some company and mobile networks block that, and the card says
-  **Could not connect**. Then set up a [TURN relay](#optional-turn-relay-for-direct-transfers),
-  or split the file into parts under 250 MB (for example with 7-Zip) and send those.
+- A direct connection needs the devices to reach each other: the same Wi-Fi or LAN, or
+  most home connections. Some company and mobile networks block that. If the site has a
+  [relay](#optional-relay-for-direct-transfers), the browsers then switch to it by
+  themselves and the cards say **through the relay, end-to-end encrypted**; the speed then
+  depends on both devices' internet connections. Without a relay the card says
+  **Could not connect**: set one up, or split the file into parts under 250 MB (for
+  example with 7-Zip) and send those.
 - To send smaller files directly too, add `p2pMinSize: 50 * 1024 * 1024` (bytes) to
   `web/config.js`.
 
@@ -164,12 +169,50 @@ the keep-alive, though.
 
 If you use a custom Supabase domain, add it to `connect-src` in `vercel.json`.
 
-### Optional: TURN relay for direct transfers
+### Optional: relay for direct transfers
+
+Many company and mobile networks don't let two browsers connect directly, so big files
+stop with **Could not connect**. The relay fixes that: a small Cloudflare Worker
+([`relay/`](relay/src/index.js)) that passes the data between the two browsers. It runs
+on the free Workers plan, which needs no credit card.
+
+1. Create a free account at [dash.cloudflare.com](https://dash.cloudflare.com/sign-up).
+2. Deploy the Worker:
+
+   ```powershell
+   cd relay
+   npx wrangler login    # opens the browser to give wrangler access to your account
+   npx wrangler deploy
+   ```
+
+   If it asks, pick a `workers.dev` subdomain. It prints the Worker's address, for example
+   `https://pasteport-relay.<subdomain>.workers.dev`.
+3. Add that address to [`web/config.js`](web/config.js), with `wss://` instead of
+   `https://`:
+
+   ```js
+   relayUrl: 'wss://pasteport-relay.<subdomain>.workers.dev',
+   ```
+
+4. Add the same `wss://` address to `connect-src` in `vercel.json`, then redeploy the site.
+5. If your site's address isn't `https://pasteport.vercel.app`, put yours in
+   `ALLOWED_ORIGINS` in [`relay/wrangler.toml`](relay/wrangler.toml) and run
+   `npx wrangler deploy` again.
+
+The browsers try a direct connection first and switch to the relay when that fails or
+hasn't worked within 10 seconds. Everything they send through it is encrypted end to end
+with a new key for every transfer, which the relay never sees, and it stores nothing.
+The free plan's daily limits (100,000 Durable Object requests and 13,000 GB-s) are
+enough for dozens of 3 GB files a day. When they are used up, the relay stops until the
+next day; nothing is charged. `ALLOWED_ORIGINS` keeps other websites from using the relay,
+but not other programs, so at worst someone could use up a day's free limits.
+
+### Optional: TURN server for direct transfers
 
 [`api/turn.js`](api/turn.js) tells the browsers which servers help them find each other.
 By default that is public STUN servers, which is enough when the devices can reach each
-other. To also get through networks that block direct connections, add a relay
-(Cloudflare Realtime TURN):
+other. Instead of, or as well as, the relay above, you can add a TURN server (Cloudflare
+Realtime TURN, which needs a payment method on the Cloudflare account):
 
 1. In the Cloudflare dashboard go to **Realtime > TURN Server** and create a TURN key.
    Save the key ID and the secret (it is shown only once).
@@ -181,7 +224,7 @@ other. To also get through networks that block direct connections, add a relay
    npx vercel deploy --prod
    ```
 
-The browsers use the relay only when they can't connect directly. Relayed data stays
+The browsers use TURN only when they can't connect directly. Data through it stays
 encrypted, so Cloudflare only sees ciphertext. Cloudflare charges $0.05 per GB after the
 first 1,000 GB a month. The endpoint has no login, so anyone who finds it can get relay
 credentials; keep an eye on the usage in the Cloudflare dashboard.
@@ -197,7 +240,10 @@ credentials; keep an eye on the usage in the Cloudflare dashboard.
   - Supabase only ever sees the room id (a hash) and ciphertext.
 - **Big files go directly.** Files over 250 MB never reach the server. The browsers
   connect to each other (WebRTC, encrypted with DTLS) after a handshake through the room's
-  encrypted channel, so only devices with the room code can take part.
+  encrypted channel, so only devices with the room code can take part. Through the
+  [relay](#optional-relay-for-direct-transfers), the data is encrypted end to end
+  (AES-256-GCM) with a new key for every transfer, sent inside the room's encrypted
+  channel, so the relay only passes on ciphertext.
 - **The code is the password.** Anyone with the code or invite link can read and post in
   the room. Codes are 10 random characters (about 50 bits). To rotate, leave the room
   and create a new one.
@@ -249,7 +295,8 @@ prevents that. If the project is paused anyway (the app suddenly can't connect),
 | Always "Connected (polling)" | WebSockets are blocked by a proxy/firewall, or public Realtime channels are disabled. It still works, with a few seconds of delay. |
 | Received text isn't on the clipboard | Switch to the PastePort window. Browsers only allow clipboard writes in a focused window. |
 | "Send clipboard" / auto-send does nothing | Allow the browser's clipboard permission for the site (lock icon in the address bar). |
-| A big file says **Could not connect** | The networks block direct connections between the devices. Put both on the same Wi-Fi, set up a [TURN relay](#optional-turn-relay-for-direct-transfers), or split the file into parts under 250 MB. |
+| A big file says **could not connect directly** | The networks block direct connections between the devices. Set up the [relay](#optional-relay-for-direct-transfers), put both on the same Wi-Fi, or split the file into parts under 250 MB. |
+| A big file says **could not connect, directly or through the relay** | Check that both devices are online and try again. If it keeps happening, check `relayUrl` in `web/config.js`, the relay address in `connect-src` in `vercel.json` and `ALLOWED_ORIGINS` in `relay/wrangler.toml` (the browser console shows which one is blocking), or the free plan's daily limits were used up. |
 | A big file is slow | Direct transfers go as fast as the network between the devices allows. Security software that inspects traffic can slow them down a lot. |
 | "Could not save: this browser cannot save a file this big" | Open the room in Safari, Chrome or Edge, not in a private window or an app's built-in browser (LINE, Facebook...), and update the browser. On iPhone or iPad it needs iOS 15.2 or later. |
 | "Could not save: not enough free space" | Free up space on the receiving device: it needs room for the file twice (except Chrome or Edge on a computer). |
@@ -268,6 +315,7 @@ web/                 the app: static HTML/CSS/JS, installable (PWA)
 supabase/setup.sql   database schema, functions, limits, permissions
 api/keepalive.js     daily Vercel Cron job that keeps the Supabase project awake
 api/turn.js          STUN/TURN servers for direct transfers
+relay/               optional Cloudflare Worker that relays direct transfers the networks block
 vercel.json          publishing, security headers, the keep-alive schedule
 tests/               automated tests and a local mock backend
 ```
@@ -288,9 +336,13 @@ npm test            # all of the below
 npm run test:crypto # crypto test vectors
 npm run test:qr     # QR encoder vs. the qrcode package, every symbol decoded with jsQR
 npm run test:sql    # setup.sql on real PostgreSQL (PGlite, in-process)
-npm run e2e         # two browser "computers" and a phone against the in-memory mock backend, including direct transfers
+npm run e2e         # two browser "computers" and a phone against the in-memory mock backend, including direct and relayed transfers
 npm run e2e:pg      # the same, against the real setup.sql running in PGlite
 ```
+
+`npm run relay` tests the relay Worker in the local Workers runtime. It isn't part of
+`npm test` because it needs wrangler: it runs `npx wrangler`, or the one in the `WRANGLER`
+environment variable.
 
 The e2e test runs under the CSP from `vercel.json`. Set `HEADED=1` to watch it, or
 `PW_CHANNEL=msedge` to use Edge.
@@ -304,8 +356,8 @@ npm run live -- https://pasteport.vercel.app
 It reads the Supabase URL and key from the site's `config.js`, checks that `setup.sql` is
 installed, that Realtime works and that `api/turn` answers. Then two browser "computers"
 exchange text and a 2.5 MB file in a new random room, an emulated phone joins it by its
-QR code, and a 3 MB file goes directly from one browser to the other. The room is
-cleared at the end. Behind a TLS-inspecting proxy, set
+QR code, and a 3 MB file goes directly from one browser to the other. If `config.js` has
+a `relayUrl`, another 3 MB file goes through the relay. The room is cleared at the end. Behind a TLS-inspecting proxy, set
 `$env:NODE_OPTIONS = '--use-system-ca'` first.
 
 To try the app locally without a Supabase project:

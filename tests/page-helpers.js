@@ -69,6 +69,9 @@ function presetName(name) {
 //   window.__picker.delay      ms added to every write, to slow a transfer down
 //   window.__picker.cancel     true: the user cancels the dialog
 //   window.__pcs               every RTCPeerConnection the page created
+//   window.__blockDirect       true: remote ICE candidates are dropped, so no direct
+//                              connection forms (set it on both pages: one side
+//                              alone still learns the other from its checks)
 function directTransferHooks() {
   const hex = (buf) => Array.from(new Uint8Array(buf)).map((x) => x.toString(16).padStart(2, '0')).join('');
   const ctl = { files: {}, delay: 0, cancel: false, picks: 0 };
@@ -127,10 +130,20 @@ function directTransferHooks() {
   window.showSaveFilePicker = ctl.fn;
   window.__picker = ctl;
   window.__pcs = [];
+  window.__blockDirect = false;
   const Native = window.RTCPeerConnection;
   if (typeof Native === 'function') {
     window.RTCPeerConnection = class extends Native {
       constructor(...args) { super(...args); window.__pcs.push(this); }
+      addIceCandidate(c, ...rest) {
+        return window.__blockDirect ? Promise.resolve() : super.addIceCandidate(c, ...rest);
+      }
+      setRemoteDescription(d, ...rest) {
+        if (window.__blockDirect && d && typeof d.sdp === 'string') {
+          d = { type: d.type, sdp: d.sdp.split('\r\n').filter((l) => !l.startsWith('a=candidate')).join('\r\n') };
+        }
+        return super.setRemoteDescription(d, ...rest);
+      }
     };
   }
 }
