@@ -1026,6 +1026,23 @@
     }
   }
 
+  /**
+   * Which page to reload when the relay can't be used because the devices have
+   * different versions of PastePort open. `stale` is from p2p.js ('peer', 'self'
+   * or 'both'), `peer` the other device's name, `sender` true on the sending page.
+   */
+  function staleHint(stale, peer, sender) {
+    const send = 'then send the file again.';
+    const accept = 'then accept the file again.';
+    if (stale === 'peer') {
+      return peer + ' has an older version of PastePort open, so the relay can\'t be used. Reload PastePort on ' + peer + ', ' + (sender ? accept : send);
+    }
+    if (stale === 'self') {
+      return 'This page has an older version of PastePort, so the relay can\'t be used. Reload this page, ' + (sender ? send : accept);
+    }
+    return 'The devices have different versions of PastePort open, so the relay can\'t be used. Reload PastePort on both, ' + send;
+  }
+
   function renderOutgoing(o) {
     const hub = state.hub;
     const card = directCard(true, o.name, o.mime, o.size);
@@ -1055,7 +1072,15 @@
         text = saved.length ? got + 'Stopped sharing.' : 'Cancelled';
       }
       card.set(text, o.state);
-      card.setLines(recs.filter((r) => r.state !== 'waiting').map((r) => [r.name, receiverLine(o, r)]));
+      const lines = recs.filter((r) => r.state !== 'waiting').map((r) => [r.name, receiverLine(o, r)]);
+      if (o.state === 'open') {
+        for (const r of recs) {
+          const stuck = r.state === 'connecting' || (r.state === 'failed' && !r.everConnected);
+          const hint = r.stale && stuck ? staleHint(r.stale, r.name, true) : '';
+          if (hint && !lines.some((l) => l[1] === hint)) lines.push(['', hint]);
+        }
+      }
+      card.setLines(lines);
       const best = sending.filter((r) => r.state === 'sending').reduce((m, r) => Math.max(m, r.bytes), -1);
       card.progress(best >= 0 ? (o.size ? best / o.size : 1) : null);
       card.actions(o.state + (saved.length ? '+' : ''), (box) => {
@@ -1109,8 +1134,12 @@
           text = P.supported()
             ? 'Sent directly from ' + inc.sender + ', not stored on the server. Keep this page open until it finishes.'
             : 'This browser cannot receive direct transfers. Open this room in Chrome, Edge or Firefox.';
+          if (P.supported() && inc.stale) line = staleHint(inc.stale, inc.sender, false);
           break;
-        case 'connecting': text = 'Connecting to ' + inc.sender + '...'; break;
+        case 'connecting':
+          text = 'Connecting to ' + inc.sender + '...';
+          if (inc.stale) line = staleHint(inc.stale, inc.sender, false);
+          break;
         case 'receiving':
           text = inc.via === 'relay'
             ? 'Receiving through the relay, end-to-end encrypted. Keep this page open.'
@@ -1128,6 +1157,7 @@
           if (!inc.everConnected && inc.error !== 'Cancelled') {
             text += inc.relayTried
               ? '. The devices could not connect, directly or through the relay. Check that both are online, then try again.'
+              : inc.stale ? '. ' + staleHint(inc.stale, inc.sender, false)
               : '. The devices could not connect directly. Try both on the same Wi-Fi, or a different network.';
           }
           break;

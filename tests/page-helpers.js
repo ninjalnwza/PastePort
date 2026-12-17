@@ -72,6 +72,8 @@ function presetName(name) {
 //   window.__blockDirect       true: remote ICE candidates are dropped, so no direct
 //                              connection forms (set it on both pages: one side
 //                              alone still learns the other from its checks)
+//   window.__failSetup         true: setRemoteDescription fails, so setting up a
+//                              direct connection throws
 function directTransferHooks() {
   const hex = (buf) => Array.from(new Uint8Array(buf)).map((x) => x.toString(16).padStart(2, '0')).join('');
   const ctl = { files: {}, delay: 0, cancel: false, picks: 0 };
@@ -131,6 +133,7 @@ function directTransferHooks() {
   window.__picker = ctl;
   window.__pcs = [];
   window.__blockDirect = false;
+  window.__failSetup = false;
   const Native = window.RTCPeerConnection;
   if (typeof Native === 'function') {
     window.RTCPeerConnection = class extends Native {
@@ -139,6 +142,7 @@ function directTransferHooks() {
         return window.__blockDirect ? Promise.resolve() : super.addIceCandidate(c, ...rest);
       }
       setRemoteDescription(d, ...rest) {
+        if (window.__failSetup) return Promise.reject(new Error('test: direct setup failed'));
         if (window.__blockDirect && d && typeof d.sdp === 'string') {
           d = { type: d.type, sdp: d.sdp.split('\r\n').filter((l) => !l.startsWith('a=candidate')).join('\r\n') };
         }

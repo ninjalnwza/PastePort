@@ -14,16 +14,21 @@
  * `accept`; either side switches when the direct attempt fails, the receiver
  * also when it has not connected within DIRECT_WAIT, and tells the other side
  * with `relay`. Once the relay worked for a file, reconnects go straight to it.
+ * A page opened before the relay (or before a change to it) can't use it; then
+ * both sides say which device to reload (stale, see staleSide).
  *
  * Signals (always carry `from` = tab id, optionally `to`):
  *   query                              a tab joined: re-announce open offers to me
- *   offer    {x, dev, n, name, size, mime, rl}   rl: the sender's relay URL, if any
+ *   offer    {x, v, dev, n, name, size, mime, rl}
+ *                                      v: P2P_VERSION, rl: the sender's relay URL, if any
  *   withdraw {x, why}                  sender stopped offering x (done|cancel|error)
  *   gone     {x}                       reply to accept: x is no longer offered
  *   bye                                this tab is closing
- *   accept   {x, dev, n, s, r, k, ro}  receiver wants x over a new session s;
- *                                      r, k: relay id and key (when both have the
- *                                      same relay), ro: use only the relay
+ *   accept   {x, v, dev, n, s, rl, r, k, ro}
+ *                                      receiver wants x over a new session s;
+ *                                      rl: the receiver's relay URL, r, k: relay id
+ *                                      and key (when both have the same relay),
+ *                                      ro: use only the relay
  *   relay    {x, s}                    switch session s to the relay now
  *   decline  {x, dev, n}
  *   cancel   {x, why}                  receiver stopped (cancel|failed)
@@ -69,6 +74,9 @@
   const RELAY_QUIET = 120000;              // give up on a peer silent this long (background tabs may tick once a minute)
   const RELAY_ID = /^[0-9a-f]{32}$/;
   const RELAY_KEY = /^[A-Za-z0-9+/]{43}=$/; // 32 bytes, base64
+  // Signal protocol version. Pages before the relay sent no `v` (0); the first
+  // relay version sent none either, but `rl` in offers and `r`, `k` in accepts (1).
+  const P2P_VERSION = 2;
 
   const SENDING = new Set(['connecting', 'sending', 'reconnecting']);
   const RECEIVING = new Set(['connecting', 'receiving', 'reconnecting']);
@@ -160,6 +168,23 @@
     } catch (_) {
       return '';
     }
+  }
+
+  /** The signal protocol version of the tab that sent `m`; `relay`: m shows it has the relay. */
+  function peerVersion(m, relay) {
+    return Number.isSafeInteger(m.v) && m.v > 0 ? m.v : relay ? 1 : 0;
+  }
+
+  /**
+   * Why a transfer can't use the relay, when this tab's relay URL (`mine`) and
+   * the other tab's (`theirs`, '' for none) differ: the side with the older
+   * PastePort ('peer' or 'self'), or 'both' when that can't be told. '' when
+   * they match (the relay can be used, or neither side has one).
+   */
+  function staleSide(mine, theirs, v) {
+    if (mine === theirs) return '';
+    if (v !== P2P_VERSION) return v < P2P_VERSION ? 'peer' : 'self';
+    return !mine ? 'self' : !theirs ? 'peer' : 'both';
   }
 
   const textEnc = new TextEncoder();
@@ -415,6 +440,7 @@
       this._chain = this._chain.then(() => (this.dead || this.relay ? null : fn())).catch((e) => {
         if (this.dead || this.relay) return;
         console.warn('PastePort direct transfer:', e);
+        if (!this.live && this.useRelay(true)) return;
         this.fail('Could not connect');
       });
     }
@@ -899,7 +925,7 @@
     _announce(to) {
       if (this.state !== 'open') return;
       const room = this.hub.room;
-      const m = { t: 'offer', x: this.id, dev: room.deviceId, n: room.deviceName, name: this.name, size: this.size, mime: this.mime };
+      const m = { t: 'offer', x: this.id, v: P2P_VERSION, dev: room.deviceId, n: room.deviceName, name: this.name, size: this.size, mime: this.mime };
       if (this.hub.relayUrl) m.rl = this.hub.relayUrl;
       if (to) m.to = to;
       this.hub._post(m);
@@ -909,7 +935,7 @@
       let rec = this.recs.get(m.from);
       if (!rec) {
         rec = {
-          tab: m.from, dev: '', name: 'Device', state: 'waiting', bytes: 0, error: null, via: null,
+          tab: m.from, dev: '', name: 'Device', state: 'waiting', bytes: 0, error: null, via: null, stale: '',
           everConnected: false, done: false, sess: null, sid: null, waitTimer: null, meter: new Meter(),
         };
         this.recs.set(m.from, rec);
@@ -942,6 +968,9 @@
         rec.state = rec.everConnected ? 'reconnecting' : 'connecting';
         const relay = typeof m.r === 'string' && RELAY_ID.test(m.r) && typeof m.k === 'string' && RELAY_KEY.test(m.k)
           ? { r: m.r, k: m.k } : null;
+        // With r and k the receiver uses this tab's relay; otherwise its own, if any.
+        const theirs = relay ? this.hub.relayUrl : typeof m.rl === 'string' && m.rl.length <= 300 ? m.rl : '';
+        rec.stale = staleSide(this.hub.relayUrl, theirs, peerVersion(m, !!relay));
         rec.sess = new SendSession(this, rec, m.s, relay);
         if (!(m.ro && rec.sess.useRelay(false))) rec.sess.start();
         this._update();
@@ -1086,6 +1115,7 @@
       this.everConnected = false;
       this.via = null;           // 'direct' | 'relay' once connected
       this.rl = typeof m.rl === 'string' && m.rl.length <= 300 ? m.rl : '';  // the sender's relay
+      this.stale = staleSide(hub.relayUrl, this.rl, peerVersion(m, !!this.rl));  // see staleSide
       this.relayTried = false;
       this.relayWorked = false;  // reconnect straight through the relay
       this.sink = null;
@@ -1184,7 +1214,8 @@
       const sess = new RecvSession(this, randomHex(8), relay);
       this.sess = sess;
       const room = this.hub.room;
-      const m = { t: 'accept', x: this.id, to: this.from, dev: room.deviceId, n: room.deviceName, s: sess.id };
+      const m = { t: 'accept', x: this.id, to: this.from, v: P2P_VERSION, dev: room.deviceId, n: room.deviceName, s: sess.id };
+      if (this.hub.relayUrl) m.rl = this.hub.relayUrl;
       const relayOnly = !!relay && this.relayWorked;
       if (relay) Object.assign(m, { r: relay.r, k: relay.k }, relayOnly ? { ro: 1 } : {});
       this.hub._post(m);

@@ -200,7 +200,9 @@ on the free Workers plan, which needs no credit card.
    `npx wrangler deploy` again.
 
 The browsers try a direct connection first and switch to the relay when that fails or
-hasn't worked within 10 seconds. Everything they send through it is encrypted end to end
+hasn't worked within 10 seconds. Both devices need a page that knows the relay: a page
+opened before it was set up can't use it, so the cards name the device to reload.
+Everything they send through it is encrypted end to end
 with a new key for every transfer, which the relay never sees, and it stores nothing.
 The free plan's daily limits (100,000 Durable Object requests and 13,000 GB-s) are
 enough for dozens of 3 GB files a day. When they are used up, the relay stops until the
@@ -295,7 +297,8 @@ prevents that. If the project is paused anyway (the app suddenly can't connect),
 | Always "Connected (polling)" | WebSockets are blocked by a proxy/firewall, or public Realtime channels are disabled. It still works, with a few seconds of delay. |
 | Received text isn't on the clipboard | Switch to the PastePort window. Browsers only allow clipboard writes in a focused window. |
 | "Send clipboard" / auto-send does nothing | Allow the browser's clipboard permission for the site (lock icon in the address bar). |
-| A big file says **could not connect directly** | The networks block direct connections between the devices. Set up the [relay](#optional-relay-for-direct-transfers), put both on the same Wi-Fi, or split the file into parts under 250 MB. |
+| A big file says **could not connect directly** | The networks block direct connections between the devices. Set up the [relay](#optional-relay-for-direct-transfers), put both on the same Wi-Fi, or split the file into parts under 250 MB. If the site already has a relay, one device still has a page from before it: reload PastePort on both (on iPhone, close the tab or swipe the Home Screen app away first). |
+| A big file says **has an older version of PastePort open** | The devices run different versions, so they can't use the relay. Reload PastePort on the device it names (on iPhone, close the tab or swipe the Home Screen app away first), then send or accept the file again. |
 | A big file says **could not connect, directly or through the relay** | Check that both devices are online and try again. If it keeps happening, check `relayUrl` in `web/config.js`, the relay address in `connect-src` in `vercel.json` and `ALLOWED_ORIGINS` in `relay/wrangler.toml` (the browser console shows which one is blocking), or the free plan's daily limits were used up. |
 | A big file is slow | Direct transfers go as fast as the network between the devices allows. Security software that inspects traffic can slow them down a lot. |
 | "Could not save: this browser cannot save a file this big" | Open the room in Safari, Chrome or Edge, not in a private window or an app's built-in browser (LINE, Facebook...), and update the browser. On iPhone or iPad it needs iOS 15.2 or later. |

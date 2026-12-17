@@ -638,6 +638,88 @@ async function main() {
       }
     });
 
+    await step('relay: an error while setting up the direct connection switches to the relay at once', async () => {
+      try {
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; });
+        // directWait is long, so only the setup error can move B to the relay in time.
+        await B.page.evaluate(() => { window.CLIPSHARE_CONFIG.directWait = 60000; window.__failSetup = true; });
+        const conns = server.stats.relay.connections;
+        const hash = await sendDirectFile('setup-error.bin', 256 * 1024);
+        const inc = direct(B.page, 'setup-error.bin');
+        await inc.locator('button', { hasText: 'Save' }).click();
+        await statusOf(inc, 'Saved as setup-error.bin').waitFor({ timeout: 20000 });
+        const saved = await picked(B.page, 'setup-error.bin');
+        assert.deepStrictEqual([saved.state, saved.size, saved.sha256], ['closed', 256 * 1024, hash]);
+        assert.strictEqual(server.stats.relay.connections - conns, 2, 'did not go through the relay');
+        await statusOf(direct(A.page, 'setup-error.bin'), 'Received by PC-B').waitFor({ timeout: 10000 });
+        await dismissBoth('setup-error.bin');
+      } finally {
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; });
+        await B.page.evaluate(() => { delete window.CLIPSHARE_CONFIG.directWait; window.__failSetup = false; });
+      }
+    });
+
+    // A page from before the relay sent offers and accepts without v and rl (and
+    // accepts without r and k). sendAsOld strips them from what `page` sends.
+    const sendAsOld = (page, type) => page.evaluate((t) => {
+      const C = window.ClipCrypto;
+      if (!window.__encryptJson) window.__encryptJson = C.encryptJson;
+      C.encryptJson = (keys, msg, aad) => {
+        if (aad === 'p2p' && msg && msg.t === t) {
+          msg = Object.assign({}, msg);
+          for (const k of ['v', 'rl', 'r', 'k', 'ro']) delete msg[k];
+        }
+        return window.__encryptJson(keys, msg, aad);
+      };
+    }, type);
+    const sendAsNew = (page) => page.evaluate(() => {
+      if (window.__encryptJson) window.ClipCrypto.encryptJson = window.__encryptJson;
+      delete window.__encryptJson;
+    });
+
+    await step('relay: when the other device has an older PastePort open, both say which one to reload', async () => {
+      try {
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 1; });
+        // The sender is old, and the browsers cannot connect directly.
+        await sendAsOld(A.page, 'offer');
+        await B.page.evaluate(() => { window.__failSetup = true; });
+        await sendDirectFile('old-sender.bin', 64 * 1024);
+        let inc = direct(B.page, 'old-sender.bin');
+        let out = direct(A.page, 'old-sender.bin');
+        const reloadA = 'PC-A has an older version of PastePort open, so the relay can\'t be used. Reload PastePort on PC-A, then send the file again.';
+        await inc.locator('.p2p-line', { hasText: reloadA }).waitFor({ timeout: 10000 });
+        await inc.locator('button', { hasText: 'Save' }).click();
+        await statusOf(inc, 'Stopped: Could not connect. ' + reloadA).waitFor({ timeout: 20000 });
+        assert.doesNotMatch(await out.textContent(), /older version/);
+        await inc.locator('button', { hasText: 'Dismiss' }).click();
+        await inc.waitFor({ state: 'detached', timeout: 5000 });
+        await out.locator('button', { hasText: 'Dismiss' }).click();
+        await out.waitFor({ state: 'detached', timeout: 5000 });
+        await sendAsNew(A.page);
+        await B.page.evaluate(() => { window.__failSetup = false; });
+
+        // The receiver is old. No direct connection forms, so A keeps connecting.
+        await sendAsOld(B.page, 'accept');
+        await A.page.evaluate(() => { window.__blockDirect = true; });
+        await B.page.evaluate(() => { window.__blockDirect = true; window.CLIPSHARE_CONFIG.directWait = 60000; });
+        await sendDirectFile('old-receiver.bin', 64 * 1024);
+        inc = direct(B.page, 'old-receiver.bin');
+        out = direct(A.page, 'old-receiver.bin');
+        await inc.locator('button', { hasText: 'Save' }).click();
+        await out.locator('.p2p-line', { hasText: 'PC-B has an older version of PastePort open, so the relay can\'t be used. Reload PastePort on PC-B, then accept the file again.' }).waitFor({ timeout: 10000 });
+        await statusOf(inc, 'Connecting to PC-A').waitFor({ timeout: 5000 });
+        assert.doesNotMatch(await inc.textContent(), /older version/);
+        await out.locator('button', { hasText: 'Cancel' }).click();
+        await statusOf(inc, 'Cancelled by the sender').waitFor({ timeout: 10000 });
+        await dismissBoth('old-receiver.bin');
+      } finally {
+        await sendAsNew(A.page);
+        await sendAsNew(B.page);
+        await A.page.evaluate(() => { window.CLIPSHARE_CONFIG.p2pMinSize = 0; window.__blockDirect = false; });
+        await B.page.evaluate(() => { delete window.CLIPSHARE_CONFIG.directWait; window.__blockDirect = false; window.__failSetup = false; });
+      }
+    });
+
     await step('clear room empties both feeds', async () => {
       A.page.once('dialog', (d) => d.accept());
       await A.page.click('#settings-btn');
